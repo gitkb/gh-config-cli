@@ -304,6 +304,21 @@ repos:
 
 **Upgrading from 1.3.0:** a config with `default_webhook` and no `use_default_webhook` keeps working but connects nothing new. Add the key to each repo that should have the default, or run `sync-from-org` to mark the repos that already have it. That marks every repo holding the webhook, so delete any that shouldn't have it first.
 
+### Labels
+
+`default_labels` are labels every repo in `repos` gets: for a label a process depends on, such as the one a CI workflow waits for.
+
+```yaml
+default_labels:
+  - name: ok-to-test
+    color: "0e8a16"            # six hex digits, no `#`; quote it so YAML reads a string
+    description: Run CI on this PR
+```
+
+- `sync` creates each label a repo lacks and corrects one whose color or description differs (an omitted description is none). It never deletes or renames a label, so a repo's other labels stay. Names match ignoring case, as on GitHub. Archived repos are skipped. `sync --dry-run` prints each label it would create or update.
+- `diff` reads each listed repo's labels and lists what `sync` would write, exiting 1 if anything is; a repo whose labels can't be read is named. `sync-from-org` keeps the file's `default_labels`.
+- Labels need a token that can write issues or pull requests (an App: `Issues` or `Pull requests`, write) for `sync`, and read them for `diff`.
+
 ### Defaults and Merging
 
 You can provide a `defaults.config.yaml` file to specify org-wide or policy defaults. All fields are optional. The main config takes precedence over defaults.

@@ -96,6 +96,11 @@ default_webhook:                  # (object, optional) Webhook of repos with use
   events:
     - push
 
+default_labels:                   # (list, optional) Labels every listed repo gets; sync never deletes one
+  - name: ok-to-test
+    color: "0e8a16"               # (string) six hex digits, no "#"
+    description: Run CI on this PR # (string, optional)
+
 default_branch_protections:       # (list, optional) Default branch protection rules
   - pattern: main
     enforce_admins: true

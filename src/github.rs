@@ -9,7 +9,7 @@
     Public APIs are documented for maintainability. Internal response structs are used for deserialization.
 */
 
-use crate::config::{Assignment, BypassMode, CheckBypass, Config, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
+use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
 use colored::*;
 use log::{debug, info, error};
@@ -345,6 +345,46 @@ pub struct WebhookResponse {
     url: String,
     config: WebhookConfigResponse,
     events: Vec<String>,
+}
+
+/// A repo's label, as GitHub lists it.
+#[derive(Debug, Deserialize)]
+struct LabelResponse {
+    name: String,
+    color: String,
+    description: Option<String>,
+}
+
+/// A write that makes a repo's labels hold a `default_labels` entry: create it, or correct the label of that name
+/// (`current`, as GitHub spells it) whose color or description differs.
+struct LabelChange<'a> {
+    label: &'a Label,
+    current: Option<String>,
+}
+
+impl LabelChange<'_> {
+    /// For people to read.
+    fn describe(&self, org: &str, repo: &str) -> String {
+        let label = self.label;
+        match &self.current {
+            None => format!("create label `{}` on {org}/{repo} (color {}, description {:?})", label.name, label.color, label.description),
+            Some(current) => format!("update label `{current}` on {org}/{repo} to color {}, description {:?}", label.color, label.description),
+        }
+    }
+}
+
+/// The writes that give a repo holding `existing` every label of `wanted`. Other labels are left alone.
+fn label_changes<'a>(existing: &[LabelResponse], wanted: &'a [Label]) -> Vec<LabelChange<'a>> {
+    wanted
+        .iter()
+        .filter_map(|label| match existing.iter().find(|l| l.name.eq_ignore_ascii_case(&label.name)) {
+            None => Some(LabelChange { label, current: None }),
+            Some(l) if !l.color.eq_ignore_ascii_case(&label.color) || l.description.as_deref().unwrap_or("") != label.description => {
+                Some(LabelChange { label, current: Some(l.name.clone()) })
+            }
+            Some(_) => None,
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -687,6 +727,39 @@ impl GitHubClient {
         debug!("Webhook update payload: {}", serde_json::to_string(&body)?);
         info!("Updating webhook {} for {}/{}", hook_id, self.org, repo_name); // Log hook_id
         self.send_patch(&url, body).await?;
+        Ok(())
+    }
+
+    async fn get_labels(&self, repo: &str) -> AppResult<Vec<LabelResponse>> {
+        self.get_all(&format!("{}/repos/{}/{}/labels?per_page=100", self.api_url, self.org, repo)).await
+    }
+
+    /// Creates each of `labels` the repo lacks and corrects those whose color or description differs.
+    async fn sync_labels(&self, repo: &str, labels: &[Label], dry_run: bool) -> AppResult<()> {
+        if labels.is_empty() {
+            return Ok(());
+        }
+        let existing = self.get_labels(repo).await?;
+        for change in label_changes(&existing, labels) {
+            let text = change.describe(&self.org, repo);
+            // Printed, not logged: a dry run must show this whatever RUST_LOG says.
+            if dry_run {
+                writeln!(std::io::stdout(), "[Dry Run] Would {text}")?;
+                continue;
+            }
+            info!("Applying: {text}");
+            let label = change.label;
+            let mut url = reqwest::Url::parse(&format!("{}/repos/{}/{}/labels", self.api_url, self.org, repo))
+                .map_err(|e| AppError::GitHubApi(format!("Bad labels URL for {}/{repo}: {e}", self.org)))?;
+            match &change.current {
+                None => self.send_post(url.as_str(), json!({"name": label.name, "color": label.color, "description": label.description})).await?,
+                Some(current) => {
+                    // A label name may hold spaces, `:` or `/`: it goes in the path as one encoded segment.
+                    url.path_segments_mut().map_err(|()| AppError::GitHubApi(format!("Bad labels URL for {}/{repo}", self.org)))?.push(current);
+                    self.send_patch(url.as_str(), json!({"color": label.color, "description": label.description})).await?
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1085,6 +1158,14 @@ impl GitHubClient {
              yaml_content.push_str("\n");
          }
 
+         if !config.default_labels.is_empty() {
+             // Serialized whole, so a value YAML must quote or write as a block (a multi-line description) is indented
+             // where it ends up.
+             let labels = std::collections::BTreeMap::from([("default_labels", &config.default_labels)]);
+             yaml_content.push_str(&serde_yaml::to_string(&labels)?);
+             yaml_content.push('\n');
+         }
+
          // Add repos (sorted)
          let mut repos = config.repos;
          repos.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1397,6 +1478,8 @@ impl GitHubClient {
             assignments,
             default_webhook,
             default_branch_protections: vec![], // Add logic if needed
+            // GitHub can't say which labels are the defaults: the file does. `diff` compares them repo by repo.
+            default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
         Ok((config, unread, unrecorded))
     }
@@ -1491,6 +1574,7 @@ impl GitHubClient {
             if let Some(webhook) = repo.webhook.as_ref() {
                 self.manage_webhooks(&repo.name, webhook, dry_run).await?;
             }
+            self.sync_labels(&repo.name, &config.default_labels, dry_run).await?;
             self.sync_required_checks(repo, &teams, dry_run).await?;
             self.update_repo_settings(repo, &current, |k| k == ALLOW_AUTO_MERGE, dry_run).await?;
         }
@@ -1530,7 +1614,29 @@ impl GitHubClient {
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let (github_config, unread, _) = self.generate_unfiltered_config_from_org(Some(&local_config)).await?;
+        let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(&local_config)).await?;
+
+        // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
+        // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
+        let mut label_drift = Vec::new();
+        if !local_config.default_labels.is_empty() {
+            for local in &local_config.repos {
+                let Some(remote) = github_config.repos.iter().find(|r| r.name == local.name) else { continue };
+                // Like sync: a repo that stays archived is skipped, and one the file unarchives gets its labels.
+                if archived(&remote.settings, &remote.name)? == Some(true) && archived(&local.settings, &local.name)? != Some(false) {
+                    continue;
+                }
+                match self.get_labels(&local.name).await {
+                    Ok(existing) => {
+                        label_drift.extend(label_changes(&existing, &local_config.default_labels).iter().map(|c| c.describe(&self.org, &local.name)));
+                    }
+                    Err(e) => {
+                        error!("Failed to fetch labels for repo {}: {}", local.name, e);
+                        unread.push(format!("{} (labels)", local.name));
+                    }
+                }
+            }
+        }
 
         // --- Step 3: Prepare final versions for diffing ---
         let mut diff_local_config = local_config.clone(); // Clone original local config
@@ -1611,7 +1717,7 @@ impl GitHubClient {
             }
         }
 
-        if !has_diffs && unread.is_empty() {
+        if !has_diffs && unread.is_empty() && label_drift.is_empty() {
             println!("No differences found between full GitHub org state and local config.");
         } else if has_diffs {
             println!("Differences found between full GitHub org state and local config:");
@@ -1619,11 +1725,17 @@ impl GitHubClient {
             println!("+++ Local Config (Normalized)"); // Adjusted header
             print!("{}", output_buffer);
         }
+        if !label_drift.is_empty() {
+            println!("Labels sync would write:");
+            for change in &label_drift {
+                println!("{}", format!("+ {change}").green());
+            }
+        }
         // Those repos match above only because their webhook came from the file: that says nothing about GitHub.
         if !unread.is_empty() {
             println!("Not compared, because they couldn't be read: {}", unread.join(", "));
         }
-        Ok(has_diffs || !unread.is_empty())
+        Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty())
     }
 }
 
@@ -1998,6 +2110,91 @@ mod tests {
 
         std::fs::write(path, explicit.replace("    archived: false\n", "    archived: true\n")).expect("write config");
         assert!(client.diff(path).await.expect("diff"), "an archive is not shown as a difference");
+    }
+
+    const LABELS: &str = "default_labels:\n- name: ok-to-test\n  color: 0e8a16\n  description: Run CI\n- name: needs review\n  color: fbca04\n";
+
+    /// Mocks `repo`'s label list.
+    async fn mock_labels(server: &mut mockito::ServerGuard, repo: &str, labels: serde_json::Value) -> mockito::Mock {
+        server.mock("GET", format!("/repos/o/{repo}/labels?per_page=100").as_str()).with_body(labels.to_string()).create_async().await
+    }
+
+    #[tokio::test]
+    async fn sync_creates_and_corrects_default_labels_and_leaves_other_labels_and_archived_repos_alone() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_org(&mut server, &[("fresh", false), ("drift", false), ("same", false), ("old", true)]).await;
+        let _labels = [
+            mock_labels(&mut server, "fresh", json!([{"name": "bug", "color": "d73a4a", "description": null}])).await,
+            // Names match ignoring case; the color ignoring case too.
+            mock_labels(&mut server, "drift", json!([{"name": "OK-To-Test", "color": "0E8A16", "description": "old"},
+                {"name": "needs review", "color": "000000", "description": null}])).await,
+            mock_labels(&mut server, "same", json!([{"name": "ok-to-test", "color": "0E8A16", "description": "Run CI"},
+                {"name": "needs review", "color": "fbca04", "description": null}])).await,
+        ];
+        let old = server.mock("GET", "/repos/o/old/labels?per_page=100").expect(0).create_async().await;
+        let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _record = [
+            record(&mut server, &writes, "POST", "/repos/o/fresh/labels").await,
+            record(&mut server, &writes, "PATCH", "/repos/o/drift/labels/OK-To-Test").await,
+            record(&mut server, &writes, "PATCH", "/repos/o/drift/labels/needs%20review").await,
+        ];
+        let config = write_file(&format!("org: o\n{LABELS}repos:\n- name: fresh\n- name: drift\n- name: same\n- name: old\n"));
+        let path = config.path().to_str().expect("utf-8 path");
+
+        client(&server).sync(path, true).await.expect("dry run");
+        assert!(writes.lock().expect("lock").is_empty(), "a dry run wrote labels");
+
+        client(&server).sync(path, false).await.expect("sync");
+        let mut writes = writes.lock().expect("lock").clone();
+        writes.sort();
+        assert_eq!(
+            writes,
+            [
+                r#"PATCH /repos/o/drift/labels/OK-To-Test {"color":"0e8a16","description":"Run CI"}"#,
+                r#"PATCH /repos/o/drift/labels/needs%20review {"color":"fbca04","description":""}"#,
+                r#"POST /repos/o/fresh/labels {"color":"0e8a16","description":"Run CI","name":"ok-to-test"}"#,
+                r#"POST /repos/o/fresh/labels {"color":"fbca04","description":"","name":"needs review"}"#,
+            ]
+        );
+        old.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn diff_shows_label_drift_and_sync_from_org_keeps_default_labels() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_org(&mut server, &[("r", false), ("old", true)]).await;
+        let out = write_file(&format!("org: o\n{LABELS}"));
+        let path = out.path().to_str().expect("utf-8 path");
+        let client = client(&server);
+        client.generate_config_and_write(path, false).await.expect("sync-from-org");
+        let generated = std::fs::read_to_string(path).expect("read output");
+        assert!(generated.contains(LABELS), "sync-from-org dropped default_labels:\n{generated}");
+
+        // A multi-line description, which YAML writes as a block, is exported where it loads back.
+        let multi = write_file("org: o\ndefault_labels:\n- name: a\n  color: '000000'\n  description: \"Run CI\\nonly when ready\"\n");
+        let multi_path = multi.path().to_str().expect("utf-8 path");
+        client.generate_config_and_write(multi_path, false).await.expect("sync-from-org with a multi-line description");
+        let reloaded = Config::from_file_with_defaults(multi_path, None).expect("exported config loads");
+        assert_eq!(reloaded.default_labels[0].description, "Run CI\nonly when ready");
+        assert_eq!(reloaded.default_labels[0].color, "000000");
+
+        // The archived repo's labels are read only when the file unarchives it, as sync would.
+        let old = mock_labels(&mut server, "old", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
+            {"name": "needs review", "color": "fbca04", "description": null}])).await.expect(1);
+        let unarchive = generated.replace("    archived: true\n", "    archived: false\n");
+        let unarchive_file = write_file(&unarchive);
+        let r_labels = mock_labels(&mut server, "r", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
+            {"name": "needs review", "color": "fbca04", "description": null}])).await;
+        client.diff(unarchive_file.path().to_str().expect("utf-8 path")).await.expect("diff");
+        old.assert_async().await;
+        r_labels.remove_async().await;
+
+        let missing = mock_labels(&mut server, "r", json!([])).await;
+        assert!(client.diff(path).await.expect("diff"), "a missing default label is no difference");
+        missing.remove_async().await;
+        let _present = mock_labels(&mut server, "r", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
+            {"name": "needs review", "color": "fbca04", "description": null}, {"name": "bug", "color": "d73a4a", "description": null}])).await;
+        assert!(!client.diff(path).await.expect("diff"), "labels that match, plus one of the repo's own, are a difference");
     }
 
     #[tokio::test]

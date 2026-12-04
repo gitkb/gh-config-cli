@@ -205,6 +205,19 @@ impl WorkflowPermissions {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+/// An issue and pull request label every repo of the config gets.
+pub struct Label {
+    /// The label's name. GitHub matches label names ignoring case.
+    pub name: String,
+    /// Six hex digits, without `#`.
+    pub color: String,
+    /// Empty: the label has no description.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)] // Added Clone
 #[serde(deny_unknown_fields)]
 ///
@@ -281,6 +294,10 @@ pub struct Config {
     /// Default branch protection rules for all repositories (if not overridden).
     #[serde(default)]
     pub default_branch_protections: Vec<BranchProtectionRule>,
+    /// Labels every repo in `repos` gets, archived ones aside. `sync` creates a missing one and corrects its color
+    /// and description; it never deletes a label, so a repo's other labels stay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_labels: Vec<Label>,
 }
 
 impl Config {
@@ -308,6 +325,20 @@ impl Config {
         // Unknown or misplaced keys are refused, naming the file, where the key is and the keys allowed there.
         let config: Config = serde_path_to_error::deserialize(main_config)
             .map_err(|e| crate::error::AppError::Config(format!("{main_path}: {}: {}", e.path(), e.inner())))?;
+        for (i, label) in config.default_labels.iter().enumerate() {
+            let problem = if label.name.trim().is_empty() {
+                Some("a label needs a name.".to_string())
+            } else if label.color.len() != 6 || !label.color.chars().all(|c| c.is_ascii_hexdigit()) {
+                Some(format!("color `{}` isn't six hex digits (write it without `#`).", label.color))
+            } else if config.default_labels.iter().take(i).any(|l| l.name.eq_ignore_ascii_case(&label.name)) {
+                Some("it is listed twice (GitHub matches label names ignoring case).".to_string())
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(crate::error::AppError::Config(format!("{main_path}: default_labels[{i}] (label {}): {problem}", label.name)));
+            }
+        }
         let allowed = crate::api_mapping::repo_settings();
         let all = crate::github_api_mapping_generated::get_github_api_mapping();
         for (i, repo) in config.repos.iter().enumerate() {
@@ -578,6 +609,28 @@ allow_force_pushes: false
         }
         let err = load(&format!("org: o\nrepos:\n- name: r\n  required_checks_bypass: [{{team: core, mode: always}}]\n{teams}")).unwrap_err();
         assert!(err.contains("needs `required_checks`"), "{err}");
+    }
+
+    #[test]
+    fn default_labels_need_a_name_a_hex_color_and_appear_once() {
+        let load = |labels: &str| {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            std::io::Write::write_all(&mut file, format!("org: o\ndefault_labels: {labels}\n").as_bytes()).unwrap();
+            Config::from_file_with_defaults(file.path().to_str().unwrap(), None).map_err(|e| e.to_string())
+        };
+        let ok = load("[{name: ok-to-test, color: 0E8a16, description: Run CI}, {name: x, color: ffffff}]").unwrap();
+        assert_eq!(ok.default_labels[0], Label { name: "ok-to-test".into(), color: "0E8a16".into(), description: "Run CI".into() });
+        assert_eq!(ok.default_labels[1].description, "");
+        for (labels, expected) in [
+            ("[{name: a, color: '#0e8a16'}]", "isn't six hex digits"),
+            ("[{name: a, color: green}]", "isn't six hex digits"),
+            ("[{name: ' ', color: 0e8a16}]", "needs a name"),
+            ("[{name: a, color: 0e8a16}, {name: A, color: ffffff}]", "listed twice"),
+            ("[{name: a, color: 0e8a16, colour: x}]", "unknown field `colour`"),
+        ] {
+            let err = load(labels).unwrap_err();
+            assert!(err.contains("default_labels") && err.contains(expected), "{labels}: {err}");
+        }
     }
 
     #[test]
