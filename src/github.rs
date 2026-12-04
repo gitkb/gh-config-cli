@@ -1159,13 +1159,10 @@ impl GitHubClient {
          }
 
          if !config.default_labels.is_empty() {
-             yaml_content.push_str("default_labels:\n");
-             for label in &config.default_labels {
-                 yaml_content.push_str(&format!("- name: {}\n  color: {}\n", serde_yaml::to_string(&label.name)?.trim(), serde_yaml::to_string(&label.color)?.trim()));
-                 if !label.description.is_empty() {
-                     yaml_content.push_str(&format!("  description: {}\n", serde_yaml::to_string(&label.description)?.trim()));
-                 }
-             }
+             // Serialized whole, so a value YAML must quote or write as a block (a multi-line description) is indented
+             // where it ends up.
+             let labels = std::collections::BTreeMap::from([("default_labels", &config.default_labels)]);
+             yaml_content.push_str(&serde_yaml::to_string(&labels)?);
              yaml_content.push('\n');
          }
 
@@ -1620,12 +1617,13 @@ impl GitHubClient {
         let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(&local_config)).await?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
-        // write to each repo's labels is listed on its own. A repo GitHub lacks or holds archived gets none.
+        // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
         let mut label_drift = Vec::new();
         if !local_config.default_labels.is_empty() {
             for local in &local_config.repos {
                 let Some(remote) = github_config.repos.iter().find(|r| r.name == local.name) else { continue };
-                if archived(&remote.settings, &remote.name)? == Some(true) {
+                // Like sync: a repo that stays archived is skipped, and one the file unarchives gets its labels.
+                if archived(&remote.settings, &remote.name)? == Some(true) && archived(&local.settings, &local.name)? != Some(false) {
                     continue;
                 }
                 match self.get_labels(&local.name).await {
@@ -2171,6 +2169,25 @@ mod tests {
         client.generate_config_and_write(path, false).await.expect("sync-from-org");
         let generated = std::fs::read_to_string(path).expect("read output");
         assert!(generated.contains(LABELS), "sync-from-org dropped default_labels:\n{generated}");
+
+        // A multi-line description, which YAML writes as a block, is exported where it loads back.
+        let multi = write_file("org: o\ndefault_labels:\n- name: a\n  color: '000000'\n  description: \"Run CI\\nonly when ready\"\n");
+        let multi_path = multi.path().to_str().expect("utf-8 path");
+        client.generate_config_and_write(multi_path, false).await.expect("sync-from-org with a multi-line description");
+        let reloaded = Config::from_file_with_defaults(multi_path, None).expect("exported config loads");
+        assert_eq!(reloaded.default_labels[0].description, "Run CI\nonly when ready");
+        assert_eq!(reloaded.default_labels[0].color, "000000");
+
+        // The archived repo's labels are read only when the file unarchives it, as sync would.
+        let old = mock_labels(&mut server, "old", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
+            {"name": "needs review", "color": "fbca04", "description": null}])).await.expect(1);
+        let unarchive = generated.replace("    archived: true\n", "    archived: false\n");
+        let unarchive_file = write_file(&unarchive);
+        let r_labels = mock_labels(&mut server, "r", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
+            {"name": "needs review", "color": "fbca04", "description": null}])).await;
+        client.diff(unarchive_file.path().to_str().expect("utf-8 path")).await.expect("diff");
+        old.assert_async().await;
+        r_labels.remove_async().await;
 
         let missing = mock_labels(&mut server, "r", json!([])).await;
         assert!(client.diff(path).await.expect("diff"), "a missing default label is no difference");
