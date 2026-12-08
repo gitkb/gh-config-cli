@@ -236,3 +236,9 @@ Read permissions: organization administration for fork approval/repository-runne
 Each field of `repos[].actions` is optional. For example, `actions: {can_approve_pull_request_reviews: false}` changes that repository's approval permission while preserving its current default token permission. Omitted fields are not written or compared, and `actions: {}` is unmanaged.
 
 Selected-repository validation uses one paginated organization repository inventory, rather than a detail request for every selected repository. Every selected name must still resolve to exactly one live private repository. API reads and writes have a 10-second connection timeout and 60-second total request timeout; existing bounded GitHub rate-limit retries and cooldowns remain in effect.
+
+Repository names are unique ignoring case. Do not mix `repos[].actions` with legacy workflow-token fields under the same repository's `settings`; ambiguous policy is rejected before planning. Where organization defaults are also declared, repository defaults cannot request broader permissions. Organization defaults are written before dependent repository policies.
+
+A new repository may declare `actions` together with an explicit creation `visibility`. Its absence is confirmed through the repository API before any write, and its workflow settings are applied after creation. An archived repository whose workflow defaults need changing must explicitly set `settings.archived: false`; policy is applied only after successful unarchive. Existing security settings are still read during preflight. Runner admission remains restricted to repositories that already exist and are private.
+
+Repository policy lookup/export matches GitHub's case-insensitive names. Runner-group `selected_workflows` are compared only when `restricted_to_workflows` is true; GitHub may retain an inactive list when restrictions are disabled, and that ignored list is not security drift.

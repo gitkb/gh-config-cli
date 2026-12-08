@@ -1335,7 +1335,7 @@ impl GitHubClient {
             };
 
             let visibility = if repo["private"].as_bool().unwrap_or(false) { Some("private".to_string()) } else { Some("public".to_string()) };
-            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name == name));
+            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
                 match self.get_access_level(&name).await {
@@ -1507,7 +1507,7 @@ impl GitHubClient {
             bypass_actors(&self.org, repo, &teams)?;
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
-        self.apply_actions_policy(actions_plan, dry_run).await?;
+        let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
         for team in &config.teams {
             info!("Processing team: {}", team.name);
             self.create_team(team, dry_run).await?;
@@ -1537,7 +1537,8 @@ impl GitHubClient {
                 None => {
                     self.create_repo(repo, dry_run).await?;
                     if dry_run {
-                        // Nothing to read until it exists; the real run applies its settings right after creating it.
+                        // Nothing to read until it exists; preview deferred security policy too.
+                        self.apply_repo_actions(&pending_actions, &repo.name, true).await?;
                         continue;
                     }
                     self.get_repo_settings(&repo.name).await?
@@ -1562,6 +1563,7 @@ impl GitHubClient {
                 (false, Some(true)) => to_archive.push(repo.name.as_str()),
                 (false, _) => {}
             }
+            self.apply_repo_actions(&pending_actions, &repo.name, dry_run).await?;
             // Auto-merge goes on only after the ruleset that gates it, so a failed ruleset write never leaves PRs
             // merging with no checks. A public repo's `access_level: none` has nothing to write.
             self.update_repo_settings(repo, &current, |k| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL), dry_run).await?;

@@ -404,6 +404,22 @@ impl Config {
         for repo in &mut config.repos {
             if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
         }
+        for (i, repo) in config.repos.iter().enumerate() {
+            if repo.name.trim().is_empty() || config.repos.iter().take(i).any(|r| r.name.eq_ignore_ascii_case(&repo.name)) {
+                return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}]: repository names must be nonempty and unique ignoring case")));
+            }
+            if let Some(actions) = &repo.actions {
+                if ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|k| repo.settings.contains_key(*k)) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions", repo.name)));
+                }
+                if let Some(org) = &config.actions {
+                    if (org.default_workflow_permissions == WorkflowPermissions::Read && actions.default_workflow_permissions == Some(WorkflowPermissions::Write))
+                        || (!org.can_approve_pull_request_reviews && actions.can_approve_pull_request_reviews == Some(true)) {
+                        return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): workflow-token defaults cannot be broader than the declared organization policy", repo.name)));
+                    }
+                }
+            }
+        }
         for (i, label) in config.default_labels.iter().enumerate() {
             let problem = if label.name.trim().is_empty() {
                 Some("a label needs a name.".to_string())
@@ -883,5 +899,24 @@ mod actions_security_tests {
         ] {
             assert!(Config::from_yaml_str(&format!("org: o\nrunner_groups: {groups}\n"), "test").is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_conflict_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_repositories_and_ambiguous_workflow_policy_are_refused_before_planning() {
+        for repos in ["[{name: repo}, {name: repo}]", "[{name: Repo}, {name: REPO}]"] {
+            let error = Config::from_yaml_str(&format!("org: o\nrepos: {repos}\n"), "test").expect_err("duplicate");
+            assert!(error.to_string().contains("unique ignoring case"));
+        }
+        for legacy in ["default_workflow_permissions: write", "can_approve_pull_request_reviews: true"] {
+            let text = format!("org: o\nrepos:\n- name: r\n  settings: {{{legacy}}}\n  actions: {{default_workflow_permissions: read}}\n");
+            assert!(Config::from_yaml_str(&text, "test").expect_err("mixed policy").to_string().contains("do not mix"));
+        }
+        let text = "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: write}\n";
+        assert!(Config::from_yaml_str(text, "test").expect_err("too broad").to_string().contains("broader"));
     }
 }
