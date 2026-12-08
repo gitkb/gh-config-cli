@@ -1095,8 +1095,9 @@ impl GitHubClient {
             Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (mut config, unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
-        actions::preserve_declared_policy(&mut config, file.as_ref());
+        let (mut config, mut unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread).await?;
+        actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
             println!("Not read, so these keep what the file has for them: {}", unread.join(", "));
         }
@@ -1160,7 +1161,7 @@ impl GitHubClient {
          if !repos.is_empty() {
              yaml_content.push_str("repos:\n");
              for repo in &repos {
-                 yaml_content.push_str(&format!("- name: {}\n", repo.name));
+                 yaml_content.push_str(&format!("- name: {}\n", serde_yaml::to_string(&repo.name)?.trim()));
 
                  if let Some(settings) = &repo.actions {
                      let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
@@ -1588,13 +1589,20 @@ impl GitHubClient {
     pub async fn diff(&self, config_path: &str) -> AppResult<bool> {
         info!("Generating diff between full GitHub org state and local config: {} (this matches what sync-from-github would write)", config_path);
 
-        // --- Step 1: Load original local config ---
         let local_config = crate::config::Config::from_file_with_defaults(config_path, None)?;
-        check_archived(&local_config)?;
+        self.diff_config(&local_config).await
+    }
+
+    /// Diff the same parsed snapshot that selected the client's organization.
+    pub async fn diff_config(&self, local_config: &Config) -> AppResult<bool> {
+        if !local_config.org.eq_ignore_ascii_case(&self.org) {
+            return Err(AppError::Config(format!("Config organization {} does not match client organization {}", local_config.org, self.org)));
+        }
+        check_archived(local_config)?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(&local_config)).await?;
+        let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.

@@ -149,8 +149,12 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
     match command {
         OrgCommand::Diff { config, security_only } => {
             info!("Starting gh-config-cli with command: diff, config: {}", config);
-            let client = client_for_config(token, &config)?;
-            if security_only { client.diff_security(&config).await } else { client.diff(&config).await }
+            let snapshot = Config::from_file_with_defaults(&config, None)?;
+            if snapshot.org.trim().is_empty() {
+                return Err(error::AppError::Config("Missing or empty org in configuration".into()));
+            }
+            let client = GitHubClient::new(token, &snapshot.org);
+            if security_only { client.diff_security_config(&snapshot).await } else { client.diff_config(&snapshot).await }
         }
         OrgCommand::Sync { config, dry_run } => {
             info!("Starting gh-config-cli with command: sync, config: {}", config);

@@ -403,6 +403,11 @@ impl Config {
             .map_err(|e| crate::error::AppError::Config(format!("{main_path}: {}: {}", e.path(), e.inner())))?;
         for repo in &mut config.repos {
             if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
+            if repo.actions.is_none() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
+                let fields: BTreeMap<_, _> = ["default_workflow_permissions", "can_approve_pull_request_reviews"].into_iter().filter_map(|key| repo.settings.remove(key).map(|value| (key.to_string(), value))).collect();
+                repo.actions = Some(serde_yaml::from_value(serde_yaml::to_value(fields)?)
+                    .map_err(|e| crate::error::AppError::Config(format!("{main_path}: repo {}: invalid legacy workflow-token policy: {e}", repo.name)))?);
+            }
         }
         for (i, repo) in config.repos.iter().enumerate() {
             if repo.name.is_empty() || repo.name == "." || repo.name == ".." || !repo.name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
@@ -462,7 +467,7 @@ impl Config {
                 if !group.restricted_to_workflows && !group.selected_workflows.is_empty() {
                     return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows would be ignored without restricted_to_workflows")));
                 }
-                if group.selected_workflows.iter().any(|w| w.trim().is_empty() || !w.contains("/.github/workflows/") || !w.contains('@')) {
+                if group.selected_workflows.iter().any(|w| !valid_workflow_selector(w)) {
                     return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows must name repository workflow paths pinned to a ref")));
                 }
             }
@@ -542,6 +547,16 @@ impl Config {
             }
         }
     }
+}
+
+fn valid_workflow_selector(selector: &str) -> bool {
+    let Some((path, reference)) = selector.split_once('@') else { return false };
+    let parts: Vec<_> = path.split('/').collect();
+    parts.len() == 5
+        && parts[2] == ".github" && parts[3] == "workflows"
+        && parts[..2].iter().all(|name| !name.is_empty() && *name != "." && *name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
+        && !parts[4].trim().is_empty() && parts[4] != "." && parts[4] != ".."
+        && !reference.is_empty() && !reference.chars().any(char::is_whitespace)
 }
 
 /// Recursively merges defaults into main config (main config takes precedence).
@@ -922,6 +937,17 @@ mod actions_security_tests {
 #[cfg(test)]
 mod policy_conflict_tests {
     use super::*;
+
+    #[test]
+    fn runner_workflow_selectors_require_owner_repo_file_and_ref() {
+        for selector in ["/.github/workflows/@", "o/r/.github/workflows/@main", "o/r/.github/workflows/ci.yml@", "/r/.github/workflows/ci.yml@main", "o//.github/workflows/ci.yml@main", "o/r/.github/workflows/../ci.yml@main", "o/r/.github/workflows/ci.yml@refs/heads/with space"] {
+            let text = format!("org: o\nrunner_groups:\n- {{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: ['{selector}']}}\n");
+            assert!(Config::from_yaml_str(&text, "test").is_err(), "{selector}");
+        }
+        for selector in ["o/r/.github/workflows/ci.yml@refs/heads/main", "o/r/.github/workflows/ci.yaml@v1", "o/r/.github/workflows/ci.yml@0123456789abcdef"] {
+            assert!(valid_workflow_selector(selector), "{selector}");
+        }
+    }
 
     #[test]
     fn sequential_rename_cannot_publish_an_admitted_private_repository() {

@@ -404,26 +404,63 @@ mod tests {
 #[cfg(test)]
 mod timeout_tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn a_stalled_response_times_out_without_retrying_or_blocking_the_next_request() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let url = format!("http://{}", listener.local_addr().expect("address"));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&paths);
         let peer = tokio::spawn(async move {
-            let (_socket, _) = listener.accept().await.expect("accept");
-            // Keeping the accepted socket open reproduces a server that never
-            // sends response headers; a configured HTTP deadline must end it.
-            sleep(Duration::from_millis(150)).await;
+            let mut stalled = Vec::new();
+            loop {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut bytes = Vec::new();
+                while !bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
+                    let length = socket.read(&mut chunk).await.expect("request");
+                    assert_ne!(length, 0, "complete request headers");
+                    bytes.extend_from_slice(&chunk[..length]);
+                }
+                let request = String::from_utf8_lossy(&bytes);
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .expect("request path")
+                    .to_string();
+                observed.lock().await.push(path.clone());
+                if path == "/stalled" {
+                    // Keep every stalled connection open, including unexpected
+                    // retries, while continuing to accept and record requests.
+                    stalled.push(socket);
+                } else {
+                    assert_eq!(path, "/follow-up");
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await
+                        .expect("response");
+                    return;
+                }
+            }
         });
         let client = GitHubHttp::with_timeouts(
             "test-token",
-            Duration::from_millis(50),
-            Duration::from_millis(30),
+            Duration::from_millis(500),
+            Duration::from_millis(100),
         );
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            client.request(Method::GET, &url, "application/vnd.github+json", None),
+            client.request(
+                Method::GET,
+                &format!("{url}/stalled"),
+                "application/vnd.github+json",
+                None,
+            ),
         )
         .await
         .expect("bounded transport");
@@ -436,11 +473,17 @@ mod timeout_tests {
         // rate-limit backoff or retry an ambiguous write/read automatically.
         let second = tokio::time::timeout(
             Duration::from_secs(1),
-            client.request(Method::GET, &url, "application/vnd.github+json", None),
+            client.request(
+                Method::GET,
+                &format!("{url}/follow-up"),
+                "application/vnd.github+json",
+                None,
+            ),
         )
         .await
         .expect("gate released");
-        assert!(second.is_err());
+        assert!(second.expect("follow-up succeeds").status().is_success());
         peer.await.expect("peer");
+        assert_eq!(*paths.lock().await, vec!["/stalled", "/follow-up"]);
     }
 }
