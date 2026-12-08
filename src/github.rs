@@ -1099,7 +1099,7 @@ impl GitHubClient {
         let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread).await?;
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
-            println!("Not read, so these keep what the file has for them: {}", unread.join(", "));
+            println!("Declarations preserved for unresolved live state: {}", unread.join(", "));
         }
         if !unrecorded.is_empty() {
             println!("Not read, so the config doesn't record them: {}", unrecorded.join(", "));
@@ -1731,7 +1731,7 @@ impl GitHubClient {
         }
         // Those repos match above only because their webhook came from the file: that says nothing about GitHub.
         if !unread.is_empty() {
-            println!("Not compared, because they couldn't be read: {}", unread.join(", "));
+            println!("Unresolved live state (unread settings or effective policy drift): {}", unread.join(", "));
         }
         Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty())
     }
