@@ -83,6 +83,7 @@ impl GitHubClient {
         let mut next = Some(format!("{}{}", self.api_url, path));
         let mut expected = None;
         let mut visited = std::collections::HashSet::new();
+        let mut identities = std::collections::HashSet::new();
         while let Some(url) = next {
             if !visited.insert(url.clone()) {
                 return Err(AppError::GitHubApi(format!(
@@ -118,6 +119,21 @@ impl GitHubClient {
                 )));
             }
             expected = Some(count);
+            if matches!(key, "repositories" | "runner_groups") {
+                let rows = body[key]
+                    .as_array()
+                    .ok_or_else(|| AppError::GitHubApi(format!("Invalid {key} from {url}")))?;
+                for row in rows {
+                    let id = row["id"].as_u64().filter(|id| *id > 0).ok_or_else(|| {
+                        AppError::GitHubApi(format!("Missing {key} identity from {url}"))
+                    })?;
+                    if !identities.insert(id) {
+                        return Err(AppError::GitHubApi(format!(
+                            "Repeated {key} identity {id}; membership changed during pagination"
+                        )));
+                    }
+                }
+            }
             let entries: Vec<T> = serde_json::from_value(body[key].clone())
                 .map_err(|e| AppError::GitHubApi(format!("Invalid {key} from {url}: {e}")))?;
             if entries.is_empty() && next.is_some() {
@@ -342,6 +358,7 @@ impl GitHubClient {
         &self,
         config: &Config,
     ) -> AppResult<(Vec<PolicyChange>, Vec<String>)> {
+        check_archived(config)?;
         if !config.org.eq_ignore_ascii_case(&self.org) {
             return Err(AppError::Config(format!(
                 "Config organization {} does not match client organization {}",
@@ -1115,6 +1132,12 @@ impl GitHubClient {
                     *name = canonical.clone();
                 }
             }
+            // Input names were unique. Any duplicates introduced here therefore
+            // came from aliases proven to name the same canonical repository.
+            let mut selected = std::collections::HashSet::new();
+            policy
+                .selected_repositories
+                .retain(|name| selected.insert(name.to_ascii_lowercase()));
         }
         Ok(Some(file))
     }
@@ -2110,13 +2133,18 @@ mod review_regressions {
         )
         .await;
         let live = Config::from_yaml_str("org: o\nrepos:\n- name: new\n", "live").expect("live");
-        let declared = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [old]}}\nrepos:\n- name: old\n  settings: {name: new}\n  actions: {default_workflow_permissions: read}\n", "file").expect("declared");
+        let declared = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [old, new]}}\nrepos:\n- name: old\n  settings: {name: new}\n  actions: {default_workflow_permissions: read}\n", "file").expect("declared");
         let mut unread = Vec::new();
         let canonical = client(&server)
             .canonicalize_export_policy(&live, Some(&declared), &mut unread)
             .await
             .expect("resolve")
             .expect("file");
+        Config::from_yaml_str(
+            &serde_yaml::to_string(&canonical).expect("serialize deduplicated intent"),
+            "export",
+        )
+        .expect("resolved aliases remain loadable");
         assert_eq!(
             canonical
                 .actions
@@ -2837,6 +2865,53 @@ mod review_regressions {
             .contains("403"));
         rejected.assert_async().await;
         stays_archived.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn repeated_selected_repository_identity_between_pages_blocks_publication() {
+        let mut server = mockito::Server::new_async().await;
+        let _repo = get(
+            &mut server,
+            "/repos/o/unsafe",
+            json!({"id":9,"name":"unsafe","private":true}),
+        )
+        .await;
+        let _policy = get(
+            &mut server,
+            "/orgs/o/actions/permissions/self-hosted-runners",
+            json!({"enabled_repositories":"selected"}),
+        )
+        .await;
+        let path = "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100";
+        let page = server
+            .mock("GET", path)
+            .with_body(r#"{"total_count":2,"repositories":[{"id":7,"name":"first"}]}"#)
+            .with_header(
+                "link",
+                &format!("<{}{path}&page=2>; rel=\"next\"", server.url()),
+            )
+            .create_async()
+            .await;
+        let repeated = server
+            .mock("GET", format!("{path}&page=2").as_str())
+            .with_body(r#"{"total_count":2,"repositories":[{"id":7,"name":"first"}]}"#)
+            .create_async()
+            .await;
+        let publication = server
+            .mock("PATCH", "/repos/o/unsafe")
+            .expect(0)
+            .create_async()
+            .await;
+        let config = file("org: o\nrepos:\n- name: unsafe\n  settings: {visibility: public}\n");
+        assert!(client(&server)
+            .sync(config.path().to_str().expect("path"), false)
+            .await
+            .expect_err("incomplete distinct membership")
+            .to_string()
+            .contains("Repeated repositories identity 7"));
+        page.assert_async().await;
+        repeated.assert_async().await;
+        publication.assert_async().await;
     }
 
     #[tokio::test]

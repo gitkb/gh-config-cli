@@ -556,6 +556,7 @@ fn valid_workflow_selector(selector: &str) -> bool {
         && parts[2] == ".github" && parts[3] == "workflows"
         && parts[..2].iter().all(|name| !name.is_empty() && *name != "." && *name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
         && !parts[4].trim().is_empty() && parts[4] != "." && parts[4] != ".."
+        && (parts[4].ends_with(".yml") || parts[4].ends_with(".yaml"))
         && !reference.is_empty() && !reference.chars().any(char::is_whitespace)
 }
 
@@ -940,7 +941,7 @@ mod policy_conflict_tests {
 
     #[test]
     fn runner_workflow_selectors_require_owner_repo_file_and_ref() {
-        for selector in ["/.github/workflows/@", "o/r/.github/workflows/@main", "o/r/.github/workflows/ci.yml@", "/r/.github/workflows/ci.yml@main", "o//.github/workflows/ci.yml@main", "o/r/.github/workflows/../ci.yml@main", "o/r/.github/workflows/ci.yml@refs/heads/with space"] {
+        for selector in ["/.github/workflows/@", "o/r/.github/workflows/ci.txt@refs/heads/main", "o/r/.github/workflows/@main", "o/r/.github/workflows/ci.yml@", "/r/.github/workflows/ci.yml@main", "o//.github/workflows/ci.yml@main", "o/r/.github/workflows/../ci.yml@main", "o/r/.github/workflows/ci.yml@refs/heads/with space"] {
             let text = format!("org: o\nrunner_groups:\n- {{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: ['{selector}']}}\n");
             assert!(Config::from_yaml_str(&text, "test").is_err(), "{selector}");
         }

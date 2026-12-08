@@ -74,3 +74,27 @@ fn rename_publication_chain_fails_both_sync_and_security_guard_before_api_access
     assert!(String::from_utf8_lossy(&sync.stderr)
         .contains("rename target `destination` is also configured"));
 }
+
+#[test]
+fn security_guard_validates_archive_values_before_api_access() {
+    for (value, expected) in [("'false'", 2), ("false", 0), ("true", 0)] {
+        let mut config = tempfile::NamedTempFile::new().expect("config");
+        writeln!(
+            config,
+            "org: example\nrepos:\n- name: r\n  settings: {{archived: {value}}}"
+        )
+        .expect("write");
+        let result = guard(
+            config.path().to_str().expect("path"),
+            Some("test-token"),
+            true,
+        )
+        .expect("run guard");
+        assert_eq!(
+            result.status.code(),
+            Some(expected),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
