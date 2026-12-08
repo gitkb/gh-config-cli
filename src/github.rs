@@ -9,6 +9,9 @@
     Public APIs are documented for maintainability. Internal response structs are used for deserialization.
 */
 
+#[path = "github_actions.rs"]
+mod actions;
+
 use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
 use colored::*;
@@ -573,7 +576,7 @@ impl GitHubClient {
     /// Makes the org's Actions workflow settings `actions`, writing only when they differ.
     async fn sync_org_actions(&self, actions: &OrgActions, dry_run: bool) -> AppResult<()> {
         let held = self.read_org_actions().await?;
-        if held == *actions {
+        if held.default_workflow_permissions == actions.default_workflow_permissions && held.can_approve_pull_request_reviews == actions.can_approve_pull_request_reviews {
             return Ok(());
         }
         let describe = |a: &OrgActions| {
@@ -584,7 +587,7 @@ impl GitHubClient {
             return Ok(());
         }
         let url = format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org);
-        self.send_put(&url, Some(serde_json::to_value(actions)?)).await?;
+        self.send_put(&url, Some(json!({"default_workflow_permissions": actions.default_workflow_permissions, "can_approve_pull_request_reviews": actions.can_approve_pull_request_reviews}))).await?;
         info!("Actions workflow settings of {} now: {}", self.org, describe(actions));
         Ok(())
     }
@@ -1111,7 +1114,8 @@ impl GitHubClient {
             Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (config, unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;  // Make sure to call an unfiltered version
+        let (mut config, unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        actions::preserve_declared_policy(&mut config, file.as_ref());  // Make sure to call an unfiltered version
         if !unread.is_empty() {
             println!("Not read, so these keep what the file has for them: {}", unread.join(", "));
         }
@@ -1125,11 +1129,14 @@ impl GitHubClient {
          let mut yaml_content = String::new();
          yaml_content.push_str(&format!("org: {}\n\n", config.org));
          if let Some(actions) = &config.actions {
-             yaml_content.push_str("actions:\n");
-             yaml_content.push_str(&format!("  default_workflow_permissions: {}\n", actions.default_workflow_permissions.as_str()));
-             yaml_content.push_str(&format!("  can_approve_pull_request_reviews: {}\n\n", actions.can_approve_pull_request_reviews));
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", actions)]))?);
+             yaml_content.push('\n');
          }
 
+         if let Some(groups) = &config.runner_groups {
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("runner_groups", groups)]))?);
+             yaml_content.push('\n');
+         }
          // Add assignments (sorted)
          let mut assignments = config.assignments;
          assignments.sort_by(|a, b| a.team.cmp(&b.team).then(a.repo.cmp(&b.repo)));
@@ -1174,6 +1181,10 @@ impl GitHubClient {
              for repo in &repos {
                  yaml_content.push_str(&format!("- name: {}\n", repo.name));
 
+                 if let Some(settings) = &repo.actions {
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
+                 }
                  // Only write settings actually fetched/relevant (potentially limited set here)
                  if !repo.settings.is_empty() {
                        yaml_content.push_str("  settings:\n");
@@ -1423,6 +1434,7 @@ impl GitHubClient {
             };
 
             repos.push(Repo {
+                actions: None,
                 name,
                 settings,
                 visibility,
@@ -1469,7 +1481,8 @@ impl GitHubClient {
             }
         }
 
-        let config = Config {
+        let mut config = Config {
+            runner_groups: None,
             org: self.org.clone(),
             actions,
             repos,
@@ -1481,6 +1494,7 @@ impl GitHubClient {
             // GitHub can't say which labels are the defaults: the file does. `diff` compares them repo by repo.
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
+        self.populate_actions_policy(&mut config, file, &mut unread).await?;
         Ok((config, unread, unrecorded))
     }
 
@@ -1511,6 +1525,8 @@ impl GitHubClient {
         for repo in &config.repos {
             bypass_actors(&self.org, repo, &teams)?;
         }
+        let actions_plan = self.plan_actions_policy(&config).await?;
+        self.apply_actions_policy(actions_plan, dry_run).await?;
         if let Some(actions) = &config.actions {
             self.sync_org_actions(actions, dry_run).await?;
         }
@@ -1655,6 +1671,15 @@ impl GitHubClient {
         // A config without `actions` leaves them alone, so there is nothing to compare.
         if diff_local_config.actions.is_none() {
             diff_github_config.actions = None;
+        }
+        for cfg in [&mut diff_local_config, &mut diff_github_config] {
+            if let Some(policy) = cfg.actions.as_mut().and_then(|a| a.self_hosted_runners.as_mut()) {
+                policy.selected_repositories.sort_by_key(|n| n.to_ascii_lowercase());
+            }
+            if let Some(groups) = cfg.runner_groups.as_mut() {
+                groups.sort_by(|a, b| a.name.cmp(&b.name));
+                for group in groups { group.selected_workflows.sort(); }
+            }
         }
         // Required checks and their bypass list are sets: their order means nothing.
         for repo in diff_local_config.repos.iter_mut().chain(diff_github_config.repos.iter_mut()) {

@@ -1,0 +1,882 @@
+//! Read, plan, and apply explicitly declared Actions security policies.
+//!
+//! Every admission decision is validated before the first write. Runner admission
+//! changes precede repository visibility writes, so publishing a repo cannot retain
+//! repository-level runner access by accident.
+
+use super::*;
+use crate::config::{
+    ForkApprovalPolicy, RunnerAdmission, RunnerGroup, SelfHostedRunners, WorkflowSettings,
+};
+
+#[derive(Debug)]
+pub(super) struct PolicyChange {
+    method: Method,
+    url: String,
+    body: serde_json::Value,
+    description: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveGroup {
+    id: u64,
+    name: String,
+    allows_public_repositories: bool,
+    restricted_to_workflows: bool,
+    selected_workflows: Vec<String>,
+    #[serde(default)]
+    inherited: bool,
+    #[serde(default)]
+    workflow_restrictions_read_only: bool,
+}
+
+impl LiveGroup {
+    fn policy(&self) -> RunnerGroup {
+        RunnerGroup {
+            name: self.name.clone(),
+            allows_public_repositories: self.allows_public_repositories,
+            restricted_to_workflows: self.restricted_to_workflows,
+            selected_workflows: sorted(&self.selected_workflows),
+        }
+    }
+}
+
+fn normalized_policy(mut policy: SelfHostedRunners) -> SelfHostedRunners {
+    policy
+        .selected_repositories
+        .sort_by_key(|n| n.to_ascii_lowercase());
+    policy
+}
+
+impl GitHubClient {
+    async fn actions_value(&self, path: &str) -> AppResult<serde_json::Value> {
+        let url = format!("{}{}", self.api_url, path);
+        serde_json::from_str(&self.get(&url).await?.text().await?)
+            .map_err(|e| AppError::GitHubApi(format!("Unexpected response from {url}: {e}")))
+    }
+
+    /// GitHub's enveloped lists need pagination just like bare-array endpoints.
+    async fn actions_list<T: DeserializeOwned>(&self, path: &str, key: &str) -> AppResult<Vec<T>> {
+        let mut result = Vec::new();
+        let mut next = Some(format!("{}{}", self.api_url, path));
+        let mut expected = None;
+        while let Some(url) = next {
+            let response = self.get(&url).await?;
+            next = next_page(response.headers())
+                .map(|target| {
+                    reqwest::Url::parse(&url)
+                        .and_then(|base| base.join(&target))
+                        .map(|url| url.to_string())
+                        .map_err(|e| {
+                            AppError::GitHubApi(format!("Invalid next page of {url}: {e}"))
+                        })
+                })
+                .transpose()?;
+            if next
+                .as_ref()
+                .is_some_and(|url| !url.starts_with(&format!("{}/", self.api_url)))
+            {
+                return Err(AppError::GitHubApi(
+                    "Refusing an Actions pagination URL outside the API".into(),
+                ));
+            }
+            let body: serde_json::Value = serde_json::from_str(&response.text().await?)?;
+            let count = body["total_count"]
+                .as_u64()
+                .ok_or_else(|| AppError::GitHubApi(format!("Missing total_count from {url}")))?;
+            if expected.is_some_and(|n| n != count) {
+                return Err(AppError::GitHubApi(format!(
+                    "Actions list changed while reading {url}; inspect the policy again"
+                )));
+            }
+            expected = Some(count);
+            let entries: Vec<T> = serde_json::from_value(body[key].clone())
+                .map_err(|e| AppError::GitHubApi(format!("Invalid {key} from {url}: {e}")))?;
+            result.extend(entries);
+        }
+        if expected != Some(result.len() as u64) {
+            return Err(AppError::GitHubApi(format!(
+                "Incomplete Actions list {path}: read {} entries, expected {expected:?}",
+                result.len()
+            )));
+        }
+        Ok(result)
+    }
+
+    async fn runner_policy(&self) -> AppResult<SelfHostedRunners> {
+        let path = format!("/orgs/{}/actions/permissions/self-hosted-runners", self.org);
+        let state = self.actions_value(&path).await?;
+        let mode: RunnerAdmission = serde_json::from_value(state["enabled_repositories"].clone())?;
+        let selected_repositories = if mode == RunnerAdmission::Selected {
+            let repos: Vec<serde_json::Value> = self
+                .actions_list(&format!("{path}/repositories?per_page=100"), "repositories")
+                .await?;
+            repos
+                .into_iter()
+                .map(|r| {
+                    r["name"].as_str().map(String::from).ok_or_else(|| {
+                        AppError::GitHubApi("Selected runner repository has no name".into())
+                    })
+                })
+                .collect::<AppResult<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(normalized_policy(SelfHostedRunners {
+            enabled_repositories: mode,
+            selected_repositories,
+        }))
+    }
+
+    async fn fork_approval(&self) -> AppResult<ForkApprovalPolicy> {
+        let state = self
+            .actions_value(&format!(
+                "/orgs/{}/actions/permissions/fork-pr-contributor-approval",
+                self.org
+            ))
+            .await?;
+        serde_json::from_value(state["approval_policy"].clone()).map_err(AppError::Json)
+    }
+
+    async fn workflow_settings(&self, repo: &str) -> AppResult<WorkflowSettings> {
+        let state = self
+            .actions_value(&format!(
+                "/repos/{}/{repo}/actions/permissions/workflow",
+                self.org
+            ))
+            .await?;
+        serde_json::from_value(json!({
+            "default_workflow_permissions": state["default_workflow_permissions"],
+            "can_approve_pull_request_reviews": state["can_approve_pull_request_reviews"],
+        }))
+        .map_err(AppError::Json)
+    }
+
+    /// Preflight *all* security policy reads and validation before performing any writes.
+    pub(super) async fn plan_actions_policy(
+        &self,
+        config: &Config,
+    ) -> AppResult<(Vec<PolicyChange>, Vec<String>)> {
+        let mut plan = Vec::new();
+        let mut unmanaged = Vec::new();
+        let desired_admission = config
+            .actions
+            .as_ref()
+            .and_then(|a| a.self_hosted_runners.as_ref());
+        let mut selected_ids = Vec::new();
+        if let Some(policy) = desired_admission {
+            for name in &policy.selected_repositories {
+                let state = self
+                    .actions_value(&format!("/repos/{}/{name}", self.org))
+                    .await?;
+                let private = state["private"].as_bool().ok_or_else(|| {
+                    AppError::GitHubApi(format!("Repo {name} has no private flag"))
+                })?;
+                let desired = config
+                    .repos
+                    .iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(name));
+                if !private || desired.map(written_public).transpose()?.flatten() == Some(true) {
+                    return Err(AppError::Config(format!("Runner admission selects {name}, which is public or is being made public. Remove it from actions.self_hosted_runners.selected_repositories before publishing it.")));
+                }
+                let id = state["id"]
+                    .as_u64()
+                    .ok_or_else(|| AppError::GitHubApi(format!("Repo {name} has no id")))?;
+                selected_ids.push(id);
+            }
+        }
+        // Also protect visibility changes when this config does not manage runner admission.
+        let mut publishes = Vec::new();
+        for repo in &config.repos {
+            if written_public(repo)? != Some(true) {
+                continue;
+            }
+            match self.get_repo_settings(&repo.name).await {
+                Ok(state) if state.get("private").and_then(|v| v.as_bool()) == Some(true) => {
+                    publishes.push(&repo.name)
+                }
+                Ok(_)
+                | Err(AppError::GitHubResponse {
+                    status: reqwest::StatusCode::NOT_FOUND,
+                    ..
+                }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if desired_admission.is_some() || !publishes.is_empty() {
+            let held = self.runner_policy().await?;
+            if desired_admission.is_none() {
+                for name in publishes {
+                    if held.enabled_repositories == RunnerAdmission::All
+                        || held
+                            .selected_repositories
+                            .iter()
+                            .any(|n| n.eq_ignore_ascii_case(name))
+                    {
+                        return Err(AppError::Config(format!("Repo {name} is being made public while repository-level runners are allowed. Declare a runner admission policy that removes it before changing visibility.")));
+                    }
+                }
+            }
+            if let Some(desired) = desired_admission {
+                let desired = normalized_policy(desired.clone());
+                let base = format!(
+                    "{}/orgs/{}/actions/permissions/self-hosted-runners",
+                    self.api_url, self.org
+                );
+                if held.enabled_repositories != desired.enabled_repositories {
+                    plan.push(PolicyChange {
+                        method: Method::PUT,
+                        url: base.clone(),
+                        body: json!({"enabled_repositories": desired.enabled_repositories}),
+                        description: format!(
+                            "set {} repository-runner admission to {} (now {})",
+                            self.org,
+                            desired.enabled_repositories.as_str(),
+                            held.enabled_repositories.as_str()
+                        ),
+                    });
+                }
+                if desired.enabled_repositories == RunnerAdmission::Selected
+                    && (held.enabled_repositories != RunnerAdmission::Selected || held != desired)
+                {
+                    selected_ids.sort();
+                    plan.push(PolicyChange {
+                        method: Method::PUT,
+                        url: format!("{base}/repositories"),
+                        body: json!({"selected_repository_ids": selected_ids}),
+                        description: format!(
+                            "set {} repository-runner private allowlist to {:?}",
+                            self.org, desired.selected_repositories
+                        ),
+                    });
+                }
+            }
+        }
+        if let Some(desired) = config.actions.as_ref().and_then(|a| a.approval_policy) {
+            let held = self.fork_approval().await?;
+            if held != desired {
+                plan.push(PolicyChange {
+                    method: Method::PUT,
+                    url: format!(
+                        "{}/orgs/{}/actions/permissions/fork-pr-contributor-approval",
+                        self.api_url, self.org
+                    ),
+                    body: json!({"approval_policy": desired}),
+                    description: format!(
+                        "set {} fork-PR approval policy to {} (now {})",
+                        self.org,
+                        serde_json::to_string(&desired)?,
+                        serde_json::to_string(&held)?
+                    ),
+                });
+            }
+        }
+        if let Some(groups) = &config.runner_groups {
+            let held: Vec<LiveGroup> = self
+                .actions_list(
+                    &format!("/orgs/{}/actions/runner-groups?per_page=100", self.org),
+                    "runner_groups",
+                )
+                .await?;
+            for group in &held {
+                if !groups.iter().any(|g| g.name == group.name) {
+                    unmanaged.push(format!("Unmanaged runner group `{}` (allows_public_repositories: {}): left unchanged", group.name, group.allows_public_repositories));
+                }
+            }
+            for desired in groups {
+                let matches: Vec<_> = held.iter().filter(|g| g.name == desired.name).collect();
+                let [live] = matches.as_slice() else {
+                    return Err(AppError::Config(format!(
+                        "Runner group `{}` must name exactly one existing group; found {}",
+                        desired.name,
+                        matches.len()
+                    )));
+                };
+                let mut desired = desired.clone();
+                desired.selected_workflows.sort();
+                if live.policy() == desired {
+                    continue;
+                }
+                if live.inherited || live.workflow_restrictions_read_only {
+                    return Err(AppError::Config(format!(
+                        "Runner group `{}` is inherited or its workflow restrictions are read-only",
+                        desired.name
+                    )));
+                }
+                plan.push(PolicyChange {
+                    method: Method::PATCH,
+                    url: format!(
+                        "{}/orgs/{}/actions/runner-groups/{}",
+                        self.api_url, self.org, live.id
+                    ),
+                    body: serde_json::to_value(&desired)?,
+                    description: format!(
+                        "set runner group `{}` policy to {}",
+                        desired.name,
+                        serde_json::to_string(&desired)?
+                    ),
+                });
+            }
+        }
+        for repo in &config.repos {
+            if let Some(desired) = &repo.actions {
+                let held = self.workflow_settings(&repo.name).await?;
+                if held != *desired {
+                    plan.push(PolicyChange {
+                        method: Method::PUT,
+                        url: format!(
+                            "{}/repos/{}/{}/actions/permissions/workflow",
+                            self.api_url, self.org, repo.name
+                        ),
+                        body: serde_json::to_value(desired)?,
+                        description: format!(
+                            "set {}/{} workflow-token defaults to {}",
+                            self.org,
+                            repo.name,
+                            serde_json::to_string(desired)?
+                        ),
+                    });
+                }
+            }
+        }
+        Ok((plan, unmanaged))
+    }
+
+    pub(super) async fn apply_actions_policy(
+        &self,
+        (plan, unmanaged): (Vec<PolicyChange>, Vec<String>),
+        dry_run: bool,
+    ) -> AppResult<()> {
+        for warning in unmanaged {
+            println!("{warning}");
+        }
+        for change in plan {
+            if dry_run {
+                println!("[Dry Run] Would {}", change.description);
+            } else {
+                self.client
+                    .request(
+                        change.method,
+                        &change.url,
+                        "application/vnd.github+json",
+                        Some(change.body),
+                    )
+                    .await?;
+                info!("Applied: {}", change.description);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read-only security drift check. Missing permissions and invalid selections are
+    /// errors, never a false match; unknown runner groups are reported as drift.
+    pub async fn diff_security(&self, config_path: &str) -> AppResult<bool> {
+        let config = Config::from_file_with_defaults(config_path, None)?;
+        let (plan, unmanaged) = self.plan_actions_policy(&config).await?;
+        let mut drift = !plan.is_empty() || !unmanaged.is_empty();
+        for warning in unmanaged {
+            println!("{warning}");
+        }
+        for change in plan {
+            println!("Security drift: would {}", change.description);
+        }
+        if let Some(desired) = &config.actions {
+            let held = self.read_org_actions().await?;
+            if held.default_workflow_permissions != desired.default_workflow_permissions
+                || held.can_approve_pull_request_reviews != desired.can_approve_pull_request_reviews
+            {
+                drift = true;
+                println!(
+                    "Security drift: {} organization workflow-token defaults differ",
+                    self.org
+                );
+            }
+        }
+        if !drift {
+            println!("Declared Actions security policies match GitHub.");
+        }
+        Ok(drift)
+    }
+
+    /// Populate only security settings the file explicitly manages. Unreadable settings
+    /// remain declared, but are marked unread so diff cannot falsely report convergence.
+    pub(super) async fn populate_actions_policy(
+        &self,
+        config: &mut Config,
+        file: Option<&Config>,
+        unread: &mut Vec<String>,
+    ) -> AppResult<()> {
+        let Some(file) = file else {
+            return Ok(());
+        };
+        if let Some(declared) = &file.actions {
+            if let Some(actions) = config.actions.as_mut() {
+                if declared.approval_policy.is_some() {
+                    actions.approval_policy = match self.fork_approval().await {
+                        Ok(policy) => Some(policy),
+                        Err(e) => {
+                            error!("Unable to read fork approval: {e}");
+                            unread.push("fork approval".into());
+                            declared.approval_policy
+                        }
+                    };
+                }
+                if declared.self_hosted_runners.is_some() {
+                    actions.self_hosted_runners = match self.runner_policy().await {
+                        Ok(policy) => Some(policy),
+                        Err(e) => {
+                            error!("Unable to read repository runner admission: {e}");
+                            unread.push("repository runner admission".into());
+                            declared.self_hosted_runners.clone()
+                        }
+                    };
+                }
+            }
+        }
+        if let Some(declared) = &file.runner_groups {
+            config.runner_groups = Some(
+                match self
+                    .actions_list::<LiveGroup>(
+                        &format!("/orgs/{}/actions/runner-groups?per_page=100", self.org),
+                        "runner_groups",
+                    )
+                    .await
+                {
+                    Ok(groups) => {
+                        for group in &groups {
+                            if !declared.iter().any(|g| g.name == group.name) {
+                                unread.push(format!("unmanaged runner group `{}` (allows_public_repositories: {}; left unchanged)", group.name, group.allows_public_repositories));
+                            }
+                        }
+                        declared
+                            .iter()
+                            .map(|g| match groups.iter().find(|r| r.name == g.name) {
+                                Some(live) => live.policy(),
+                                None => {
+                                    unread.push(format!("runner group `{}` is missing", g.name));
+                                    g.clone()
+                                }
+                            })
+                            .collect()
+                    }
+                    Err(e) => {
+                        error!("Unable to read runner groups: {e}");
+                        unread.push("runner groups".into());
+                        declared.clone()
+                    }
+                },
+            );
+        }
+        for repo in &mut config.repos {
+            if let Some(declared) = file
+                .repos
+                .iter()
+                .find(|r| r.name == repo.name)
+                .and_then(|r| r.actions.as_ref())
+            {
+                repo.actions = Some(match self.workflow_settings(&repo.name).await {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        error!("Unable to read {} workflow defaults: {e}", repo.name);
+                        unread.push(format!("{} workflow defaults", repo.name));
+                        declared.clone()
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// These fields are persisted intent: exporting live state must not silently weaken them.
+pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config>) {
+    let Some(file) = file else {
+        return;
+    };
+    if let (Some(live), Some(declared)) = (&mut config.actions, &file.actions) {
+        *live = declared.clone();
+    }
+    config.runner_groups.clone_from(&file.runner_groups);
+    for repo in &mut config.repos {
+        repo.actions = file
+            .repos
+            .iter()
+            .find(|r| r.name == repo.name)
+            .and_then(|r| r.actions.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::{Matcher, Server, ServerGuard};
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    fn client(server: &ServerGuard) -> GitHubClient {
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        client
+    }
+
+    fn file(yaml: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().expect("file");
+        write!(file, "{yaml}").expect("write");
+        file
+    }
+
+    async fn get(server: &mut ServerGuard, path: &str, body: serde_json::Value) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .with_body(body.to_string())
+            .create_async()
+            .await
+    }
+
+    async fn record(
+        server: &mut ServerGuard,
+        writes: &Arc<Mutex<Vec<String>>>,
+        method: &str,
+        path: &str,
+    ) -> mockito::Mock {
+        let writes = Arc::clone(writes);
+        let method = method.to_string();
+        let path = path.to_string();
+        server
+            .mock(method.as_str(), path.as_str())
+            .with_body_from_request(move |r| {
+                writes.lock().expect("lock").push(format!(
+                    "{} {} {}",
+                    r.method(),
+                    r.path(),
+                    String::from_utf8_lossy(r.body().expect("body"))
+                ));
+                Vec::new()
+            })
+            .create_async()
+            .await
+    }
+
+    const WORKFLOW: &str = "/orgs/o/actions/permissions/workflow";
+    const RUNNERS: &str = "/orgs/o/actions/permissions/self-hosted-runners";
+    const SELECTED: &str =
+        "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100";
+    const SELECTED_WRITE: &str = "/orgs/o/actions/permissions/self-hosted-runners/repositories";
+    const GROUPS: &str = "/orgs/o/actions/runner-groups?per_page=100";
+    const APPROVAL: &str = "/orgs/o/actions/permissions/fork-pr-contributor-approval";
+
+    fn actions(extra: &str) -> String {
+        format!("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n{extra}")
+    }
+
+    #[tokio::test]
+    async fn omitted_security_blocks_make_no_security_requests() {
+        let server = Server::new_async().await;
+        let config = Config::from_yaml_str("org: o\n", "test").expect("config");
+        let (plan, unmanaged) = client(&server)
+            .plan_actions_policy(&config)
+            .await
+            .expect("plan");
+        assert!(plan.is_empty() && unmanaged.is_empty());
+    }
+
+    #[tokio::test]
+    async fn private_selection_approval_groups_and_repo_tokens_are_planned_read_only() {
+        let mut server = Server::new_async().await;
+        let _repo = get(&mut server, "/repos/o/r", json!({"id": 7, "private": true})).await;
+        let _runners = get(&mut server, RUNNERS, json!({"enabled_repositories": "all"})).await;
+        let _approval = get(
+            &mut server,
+            APPROVAL,
+            json!({"approval_policy": "first_time_contributors"}),
+        )
+        .await;
+        let _groups = get(&mut server, GROUPS, json!({"total_count": 2, "runner_groups": [
+            {"id": 1, "name": "Default", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []},
+            {"id": 2, "name": "vendor-new", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []}
+        ]})).await;
+        let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true})).await;
+        let config = Config::from_yaml_str(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"), "test").expect("config");
+        let (plan, unmanaged) = client(&server)
+            .plan_actions_policy(&config)
+            .await
+            .expect("plan");
+        assert_eq!(plan.len(), 5);
+        assert_eq!(plan[0].body, json!({"enabled_repositories": "selected"}));
+        assert_eq!(plan[1].body, json!({"selected_repository_ids": [7]}));
+        assert_eq!(
+            plan[2].body,
+            json!({"approval_policy": "all_external_contributors"})
+        );
+        assert!(plan[3].url.ends_with("/runner-groups/1"));
+        assert!(plan[4]
+            .url
+            .ends_with("/repos/o/r/actions/permissions/workflow"));
+        assert_eq!(unmanaged.len(), 1);
+        assert!(unmanaged[0].contains("vendor-new") && unmanaged[0].contains("true"));
+        // No write mock exists: planning and dry-run must stay entirely read-only.
+        client(&server)
+            .apply_actions_policy((plan, unmanaged), true)
+            .await
+            .expect("dry run");
+    }
+
+    #[tokio::test]
+    async fn public_nonexistent_and_planned_public_selections_fail_before_any_write() {
+        for (private, publish, status) in
+            [(false, false, 200), (true, true, 200), (true, false, 404)]
+        {
+            let mut server = Server::new_async().await;
+            let _repo = server
+                .mock("GET", "/repos/o/r")
+                .with_status(status)
+                .with_body(json!({"id": 7, "private": private}).to_string())
+                .create_async()
+                .await;
+            let writes = server
+                .mock("PUT", Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let yaml = actions(&format!("  self_hosted_runners: {{enabled_repositories: selected, selected_repositories: [r]}}\n{}", if publish { "repos:\n- name: r\n  settings: {visibility: public}\n" } else { "" }));
+            let config = file(&yaml);
+            let error = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await
+                .expect_err("refuse admission");
+            assert!(
+                error
+                    .to_string()
+                    .contains(if status == 404 { "404" } else { "public" }),
+                "{error}"
+            );
+            writes.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publishing_a_selected_repo_without_removing_admission_is_refused() {
+        let mut server = Server::new_async().await;
+        let _repo = get(
+            &mut server,
+            "/repos/o/r",
+            json!({"id": 7, "private": true, "visibility": "private"}),
+        )
+        .await;
+        let _runners = get(
+            &mut server,
+            RUNNERS,
+            json!({"enabled_repositories": "selected"}),
+        )
+        .await;
+        let _selected = get(
+            &mut server,
+            SELECTED,
+            json!({"total_count": 1, "repositories": [{"id": 7, "name": "r"}]}),
+        )
+        .await;
+        let writes = server
+            .mock("PATCH", Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let config = file("org: o\nrepos:\n- name: r\n  settings: {visibility: public}\n");
+        let err = client(&server)
+            .sync(config.path().to_str().expect("path"), false)
+            .await
+            .expect_err("must remove access");
+        assert!(
+            err.to_string().contains("before changing visibility"),
+            "{err}"
+        );
+        writes.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn admission_removal_precedes_visibility_and_a_failed_removal_blocks_publication() {
+        for status in [204, 403] {
+            let mut server = Server::new_async().await;
+            let _repo = get(
+                &mut server,
+                "/repos/o/r",
+                json!({"id": 7, "private": true, "visibility": "private", "archived": false}),
+            )
+            .await;
+            let _runners = get(
+                &mut server,
+                RUNNERS,
+                json!({"enabled_repositories": "selected"}),
+            )
+            .await;
+            let _selected = get(
+                &mut server,
+                SELECTED,
+                json!({"total_count": 1, "repositories": [{"id": 7, "name": "r"}]}),
+            )
+            .await;
+            let _workflow = get(&mut server, WORKFLOW, json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true})).await;
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let w = Arc::clone(&writes);
+            let _remove = server
+                .mock("PUT", SELECTED_WRITE)
+                .match_body(Matcher::Json(json!({"selected_repository_ids": []})))
+                .with_status(status)
+                .with_body_from_request(move |_| {
+                    w.lock().expect("lock").push("remove".into());
+                    Vec::new()
+                })
+                .create_async()
+                .await;
+            let _publish = record(&mut server, &writes, "PATCH", "/repos/o/r").await;
+            let config = file(&actions("  self_hosted_runners: {enabled_repositories: selected, selected_repositories: []}\nrepos:\n- name: r\n  settings: {visibility: public}\n"));
+            let result = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await;
+            let held = writes.lock().expect("lock");
+            assert_eq!(held.first().map(String::as_str), Some("remove"));
+            if status == 204 {
+                result.expect("safe publication");
+                assert_eq!(held.len(), 2);
+                assert!(held[1].starts_with("PATCH /repos/o/r "));
+            } else {
+                assert!(result
+                    .expect_err("failed removal")
+                    .to_string()
+                    .contains("403"));
+                assert_eq!(
+                    held.len(),
+                    1,
+                    "visibility changed after failed admission removal"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn enveloped_pagination_checks_every_page_and_unknown_groups_are_security_drift() {
+        let mut server = Server::new_async().await;
+        let _page1 = server.mock("GET", GROUPS).with_header("link", &format!("<{}/orgs/o/actions/runner-groups?per_page=100&page=2>; rel=\"next\"", server.url())).with_body(json!({"total_count":2,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]}).to_string()).create_async().await;
+        let _page2 = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100&page=2", json!({"total_count":2,"runner_groups":[{"id":2,"name":"unmanaged","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let config = file("org: o\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n");
+        assert!(client(&server)
+            .diff_security(config.path().to_str().expect("path"))
+            .await
+            .expect("drift"));
+    }
+
+    #[tokio::test]
+    async fn matching_declared_policies_are_not_rewritten() {
+        let mut server = Server::new_async().await;
+        let _repo = get(&mut server, "/repos/o/r", json!({"id": 7, "private": true})).await;
+        let _policy = get(
+            &mut server,
+            RUNNERS,
+            json!({"enabled_repositories": "selected"}),
+        )
+        .await;
+        let _selected = get(
+            &mut server,
+            SELECTED,
+            json!({"total_count": 1, "repositories": [{"name": "r", "id": 7}]}),
+        )
+        .await;
+        let _approval = get(
+            &mut server,
+            APPROVAL,
+            json!({"approval_policy": "all_external_contributors"}),
+        )
+        .await;
+        let _groups = get(&mut server, GROUPS, json!({"total_count": 1, "runner_groups": [{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let _org = get(
+            &mut server,
+            WORKFLOW,
+            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+        )
+        .await;
+        let _repo_token = get(
+            &mut server,
+            "/repos/o/r/actions/permissions/workflow",
+            json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),
+        )
+        .await;
+        let config = file(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"));
+        let path = config.path().to_str().expect("path");
+        let (plan, unmanaged) = client(&server)
+            .plan_actions_policy(&Config::from_file_with_defaults(path, None).expect("config"))
+            .await
+            .expect("matching plan");
+        assert!(plan.is_empty() && unmanaged.is_empty());
+        assert!(!client(&server)
+            .diff_security(path)
+            .await
+            .expect("matching guard"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_lists_and_unreadable_security_state_are_errors() {
+        let mut server = Server::new_async().await;
+        let page = get(
+            &mut server,
+            GROUPS,
+            json!({"total_count":1,"runner_groups":[]}),
+        )
+        .await;
+        let config = file("org: o\nrunner_groups: []\n");
+        assert!(client(&server)
+            .diff_security(config.path().to_str().expect("path"))
+            .await
+            .expect_err("incomplete")
+            .to_string()
+            .contains("Incomplete"));
+        page.remove_async().await;
+        let _denied = server
+            .mock("GET", GROUPS)
+            .with_status(403)
+            .with_body("Forbidden")
+            .create_async()
+            .await;
+        assert!(client(&server)
+            .diff_security(config.path().to_str().expect("path"))
+            .await
+            .expect_err("denied")
+            .to_string()
+            .contains("403"));
+    }
+
+    #[tokio::test]
+    async fn export_preserves_declared_security_intent_but_security_diff_reads_live_drift() {
+        let mut server = Server::new_async().await;
+        let _workflow = get(
+            &mut server,
+            WORKFLOW,
+            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+        )
+        .await;
+        let _teams = get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await;
+        let _members = get(&mut server, "/orgs/o/members?per_page=100", json!([])).await;
+        let _repos = get(&mut server, "/orgs/o/repos?per_page=100", json!([])).await;
+        let _approval = get(
+            &mut server,
+            APPROVAL,
+            json!({"approval_policy":"first_time_contributors"}),
+        )
+        .await;
+        let _runners = get(&mut server, RUNNERS, json!({"enabled_repositories":"all"})).await;
+        let _groups = get(&mut server, GROUPS, json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let text = "org: o\nactions:\n  default_workflow_permissions: read\n  can_approve_pull_request_reviews: false\n  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: []}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n";
+        let config = file(text);
+        let path = config.path().to_str().expect("path");
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("export");
+        let exported = Config::from_file_with_defaults(path, None).expect("reload");
+        let expected = Config::from_yaml_str(text, "expected").expect("expected");
+        assert_eq!(exported.actions, expected.actions);
+        assert_eq!(exported.runner_groups, expected.runner_groups);
+        assert!(client(&server)
+            .diff_security(path)
+            .await
+            .expect("must report live drift"));
+    }
+}

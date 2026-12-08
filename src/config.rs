@@ -75,6 +75,9 @@ pub struct Repo {
     pub name: String,
     #[serde(default = "RepoSettings::new")]
     pub settings: RepoSettings, // Now extensible
+    /// Repository workflow-token defaults. Absent: leave them alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<WorkflowSettings>,
     #[serde(default)]
     pub visibility: Option<String>,
     /// Whether the repo gets the config's `default_webhook`. Being listed alone connects nothing.
@@ -184,6 +187,66 @@ pub struct OrgActions {
     pub default_workflow_permissions: WorkflowPermissions,
     /// Whether Actions may create and approve pull requests.
     pub can_approve_pull_request_reviews: bool,
+    /// Fork workflows requiring a maintainer's approval. Absent: leave the policy alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<ForkApprovalPolicy>,
+    /// Repository-level self-hosted runner admission. Absent: leave it alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_hosted_runners: Option<SelfHostedRunners>,
+}
+
+
+/// Workflow token defaults for a repository.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowSettings {
+    pub default_workflow_permissions: WorkflowPermissions,
+    pub can_approve_pull_request_reviews: bool,
+}
+
+/// GitHub's fork PR contributor approval policies.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkApprovalPolicy {
+    FirstTimeContributorsNewToGithub,
+    FirstTimeContributors,
+    AllExternalContributors,
+}
+
+/// Admission policy for repository-level self-hosted runners.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SelfHostedRunners {
+    pub enabled_repositories: RunnerAdmission,
+    #[serde(default)]
+    pub selected_repositories: Vec<String>,
+}
+
+/// This security policy deliberately supports deny-all or explicit private-repo admission.
+/// Unrestricted (`all`) admission is read and reported as drift, but cannot be requested.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerAdmission {
+    /// Read from GitHub for drift reporting; refused in desired configuration.
+    All,
+    None,
+    Selected,
+}
+
+impl RunnerAdmission {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::All => "all", Self::None => "none", Self::Selected => "selected" }
+    }
+}
+
+/// Policy for an existing named organization runner group. Unlisted groups are never changed.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerGroup {
+    pub name: String,
+    pub allows_public_repositories: bool,
+    pub restricted_to_workflows: bool,
+    pub selected_workflows: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +339,9 @@ pub struct Config {
     /// The org's Actions workflow settings. Absent: `sync` leaves them alone.
     #[serde(default)]
     pub actions: Option<OrgActions>,
+    /// Existing named runner groups to manage. Absent: do not read or change groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_groups: Option<Vec<RunnerGroup>>,
     /// List of repository configurations.
     #[serde(default)]
     pub repos: Vec<Repo>,
@@ -337,6 +403,35 @@ impl Config {
             };
             if let Some(problem) = problem {
                 return Err(crate::error::AppError::Config(format!("{main_path}: default_labels[{i}] (label {}): {problem}", label.name)));
+            }
+        }
+        if let Some(groups) = &config.runner_groups {
+            for (i, group) in groups.iter().enumerate() {
+                if group.name.trim().is_empty() || groups.iter().take(i).any(|g| g.name == group.name) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: group names must be nonempty and unique")));
+                }
+                if group.restricted_to_workflows && group.selected_workflows.is_empty() {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: restricted_to_workflows needs a nonempty selected_workflows list")));
+                }
+                if !group.restricted_to_workflows && !group.selected_workflows.is_empty() {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows would be ignored without restricted_to_workflows")));
+                }
+                if group.selected_workflows.iter().any(|w| w.trim().is_empty() || !w.contains("/.github/workflows/") || !w.contains('@')) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows must name repository workflow paths pinned to a ref")));
+                }
+            }
+        }
+        if let Some(policy) = config.actions.as_ref().and_then(|a| a.self_hosted_runners.as_ref()) {
+            if policy.enabled_repositories == RunnerAdmission::All {
+                return Err(crate::error::AppError::Config(format!("{main_path}: actions.self_hosted_runners: unrestricted `all` admission is refused; use selected private repositories or none")));
+            }
+            if policy.enabled_repositories == RunnerAdmission::None && !policy.selected_repositories.is_empty() {
+                return Err(crate::error::AppError::Config(format!("{main_path}: actions.self_hosted_runners: selected_repositories requires enabled_repositories: selected")));
+            }
+            for (i, name) in policy.selected_repositories.iter().enumerate() {
+                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) || policy.selected_repositories.iter().take(i).any(|n| n.eq_ignore_ascii_case(name)) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: actions.self_hosted_runners.selected_repositories[{i}]: use unique repository names without an owner or path")));
+                }
             }
         }
         let allowed = crate::api_mapping::repo_settings();
@@ -577,7 +672,7 @@ allow_force_pushes: false
             Config::from_file_with_defaults(file.path().to_str().unwrap(), None).map_err(|e| e.to_string())
         };
         let ok = load("{default_workflow_permissions: read, can_approve_pull_request_reviews: false}").unwrap();
-        assert_eq!(ok.actions, Some(OrgActions { default_workflow_permissions: WorkflowPermissions::Read, can_approve_pull_request_reviews: false }));
+        assert_eq!(ok.actions, Some(OrgActions { default_workflow_permissions: WorkflowPermissions::Read, can_approve_pull_request_reviews: false, approval_policy: None, self_hosted_runners: None }));
         for (actions, expected) in [
             ("{default_workflow_permissions: admin, can_approve_pull_request_reviews: false}", "unknown variant `admin`"),
             ("{default_workflow_permissions: read, can_approve_pull_request_reviews: false, can_approve: true}", "unknown field `can_approve`"),
@@ -746,5 +841,34 @@ default_webhook:
         assert_eq!(config.users.len(), 2);
         assert_eq!(config.assignments.len(), 1);
         assert!(config.default_webhook.is_some());
+    }
+}
+#[cfg(test)]
+mod actions_security_tests {
+    use super::*;
+
+    #[test]
+    fn security_policy_schema_preserves_omission_and_refuses_unsafe_admission() {
+        let omitted = Config::from_yaml_str("org: o\nrepos:\n- name: r\n", "test").expect("legacy config");
+        assert!(omitted.actions.is_none() && omitted.runner_groups.is_none() && omitted.repos[0].actions.is_none());
+        let good = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [internal]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: public-project\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n", "test").expect("security config");
+        assert_eq!(good.actions.expect("actions").approval_policy, Some(ForkApprovalPolicy::AllExternalContributors));
+        assert_eq!(good.repos[0].actions.as_ref().expect("repo actions").default_workflow_permissions, WorkflowPermissions::Read);
+        for (policy, error) in [
+            ("{enabled_repositories: all}", "unrestricted"),
+            ("{enabled_repositories: none, selected_repositories: [r]}", "requires"),
+            ("{enabled_repositories: selected, selected_repositories: [r, R]}", "unique"),
+            ("{enabled_repositories: selected, selected_repositories: [other/r]}", "without an owner"),
+        ] {
+            let text = format!("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {policy}\n");
+            assert!(Config::from_yaml_str(&text, "test").expect_err("unsafe config").to_string().contains(error));
+        }
+        for groups in [
+            "[{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: []}]",
+            "[{name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: [o/r/.github/workflows/ci.yml@main]}]",
+            "[{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: [unversioned]}]",
+        ] {
+            assert!(Config::from_yaml_str(&format!("org: o\nrunner_groups: {groups}\n"), "test").is_err());
+        }
     }
 }

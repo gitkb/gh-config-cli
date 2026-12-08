@@ -35,6 +35,9 @@ enum OrgCommand {
     Diff {
         /// Path to the config file
         config: String,
+        /// Check only declared Actions security policies (exit 0 match, 1 drift, 2 error)
+        #[arg(long)]
+        security_only: bool,
     },
     /// Sync local config to GitHub
     Sync {
@@ -79,7 +82,9 @@ enum AppCommand {
 #[tokio::main]
 async fn main() {
     env_logger::init();
-    match run().await {
+    let args = Args::parse();
+    let security_only = matches!(&args.command, Command::Org(OrgCommand::Diff { security_only: true, .. }));
+    match run(args).await {
         Ok(false) => process::exit(0), // No diffs or successful sync/sync-from-org
         Ok(true) => {
             info!("Exiting with code 1 due to differences found.");
@@ -87,13 +92,12 @@ async fn main() {
         }
         Err(e) => {
             error!("Application error: {}", e);
-            process::exit(1); // Error occurred
+            process::exit(if security_only { 2 } else { 1 }); // Error occurred
         }
     }
 }
 
-async fn run() -> AppResult<bool> {
-    let args = Args::parse();
+async fn run(args: Args) -> AppResult<bool> {
     match args.command {
         Command::App { command } => run_app(command)
             .await
@@ -143,9 +147,10 @@ async fn run_app(command: AppCommand) -> anyhow::Result<()> {
 /// Returns whether differences were found (only `diff` reports any).
 async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
     match command {
-        OrgCommand::Diff { config } => {
+        OrgCommand::Diff { config, security_only } => {
             info!("Starting gh-config-cli with command: diff, config: {}", config);
-            client_for_config(token, &config)?.diff(&config).await
+            let client = client_for_config(token, &config)?;
+            if security_only { client.diff_security(&config).await } else { client.diff(&config).await }
         }
         OrgCommand::Sync { config, dry_run } => {
             info!("Starting gh-config-cli with command: sync, config: {}", config);

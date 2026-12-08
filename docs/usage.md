@@ -44,9 +44,22 @@ org: gitkb                # (string) Name of the GitHub organization
 actions:                          # (object, optional) Org Actions workflow settings; absent: left alone
   default_workflow_permissions: read        # (string) read or write: a workflow's default GITHUB_TOKEN permissions
   can_approve_pull_request_reviews: false   # (bool) Whether Actions may create and approve PRs
+  approval_policy: all_external_contributors # (optional) all_external_contributors, first_time_contributors, first_time_contributors_new_to_github
+  self_hosted_runners:                     # (optional) Repository-level runner admission, separate from groups
+    enabled_repositories: selected        # selected or none; unrestricted all is refused
+    selected_repositories: [private-repo]  # Existing private repository names; never public repositories
+
+runner_groups:                            # (optional) Only these existing groups are managed
+  - name: Default
+    allows_public_repositories: false
+    restricted_to_workflows: false
+    selected_workflows: []
 
 repos:                            # (list) Repository configurations
   - name: my-repo                 # (string) Repository name
+    actions:                      # (optional) This repository's workflow-token defaults
+      default_workflow_permissions: read
+      can_approve_pull_request_reviews: false
     settings:                     # (map) GitHub repo settings from the API mapping (see below)
       allow_merge_commit: false   # (bool) Example setting
       allow_squash_merge: true
@@ -205,3 +218,17 @@ to see all available options and commands.
 - [GitHub Actions examples](./ci-examples.md)
 - [Configuration schema](../README.md#configuration)
 - [Architecture Overview](./architecture.md)
+
+### Actions security drift guard
+
+`gh-config diff config.yaml --security-only` reads only explicitly declared Actions security policies. Exit codes are **0** for a match, **1** for drift, and **2** for API, authentication, or validation errors. It performs no writes. Use it before automatic configuration import; any nonzero result needs attention.
+
+Security fields are persisted intent: `sync-from-org` preserves the file's declared organization Actions settings, named runner groups, and per-repository workflow defaults. It never silently imports a weaker live policy over them. Both ordinary `diff` and the security-only guard still compare against live policy.
+
+Omitted security blocks produce no additional security API calls during `sync`. Explicit `runner_groups: []` inventories every existing group as unmanaged drift; an absent block does not inspect groups. Unlisted groups are reported and left unchanged, including new vendor-created groups. A missing or inherited/read-only group is refused rather than recreated or changed. This tool does not change group membership or repository access lists.
+
+Runner admission selects existing private repositories by name and resolves their current IDs through GitHub. Unknown repositories, public selections, and selections that this config makes public fail before any writes. When this config publishes an existing private repository, it must first remove that repository from admission; an admission write failure prevents the visibility change. A matching policy does not rewrite the allowlist. Repository-level runners remain a separate access boundary from organization runner groups.
+
+Changing `all` admission to `selected` requires GitHub's policy write before its allowlist write; during that transition repository-level runner admission is temporarily empty. Existing private CI may wait for new runner registration until the allowlist is installed. Any write error stops the command without broadening access. New repositories must be created before they can enter an explicit runner allowlist. An allowlisted repository made public outside this tool will be rejected at the next validation; enforce the visibility transition through reviewed configuration and monitor the security guard.
+
+Read permissions: organization administration for fork approval/repository-runner policy and organization self-hosted runners for runner groups; repository administration for per-repository token defaults. Apply needs the corresponding write permissions. Do not grant these to untrusted PR execution.
