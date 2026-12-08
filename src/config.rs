@@ -405,6 +405,9 @@ impl Config {
             if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
         }
         for (i, repo) in config.repos.iter().enumerate() {
+            if repo.name.is_empty() || repo.name == "." || repo.name == ".." || !repo.name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+                return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}]: use a literal repository name without an owner, path, or URL encoding")));
+            }
             if repo.name.trim().is_empty() || config.repos.iter().take(i).any(|r| r.name.eq_ignore_ascii_case(&repo.name)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}]: repository names must be nonempty and unique ignoring case")));
             }
@@ -950,6 +953,16 @@ mod policy_conflict_tests {
         ] {
             Config::from_yaml_str(&format!("org: o\nrepos: {repos}\n"), "test").expect("independent rename");
         }
+    }
+
+    #[test]
+    fn encoded_or_normalized_repository_names_cannot_hide_a_rename_destination() {
+        for name in ["%64estination", "destination/../destination", "destination?ignored", "destination#ignored", ".", "..", "destination with spaces"] {
+            let text = format!("org: o\nrepos:\n- name: source\n  settings: {{name: destination}}\n- name: '{name}'\n  settings: {{visibility: public}}\n");
+            let error = Config::from_yaml_str(&text, "test").expect_err("literal identities only");
+            assert!(error.to_string().contains("literal repository name"), "{error}");
+        }
+        Config::from_yaml_str("org: o\nrepos:\n- name: .github\n- name: valid_Repo-1.2\n", "test").expect("valid literal names");
     }
 
     #[test]
