@@ -243,3 +243,5 @@ A new repository may declare `actions` together with an explicit creation `visib
 
 Repository policy lookup/export matches GitHub's case-insensitive names. Runner-group `selected_workflows` are compared only when `restricted_to_workflows` is true; GitHub may retain an inactive list when restrictions are disabled, and that ignored list is not security drift.
 A declared repository with workflow-token policy also remains in an export when it is missing from the live organization inventory, preserving pending creation or a deleted repository's explicit policy instead of silently dropping that intent.
+
+Top-level `repos[].visibility` remains creation-only: it does not publish an existing private repository. Nevertheless, an explicitly selected repository declaring top-level `visibility: public` is a conflict for the selected-private admission policy and fails preflight. Correct that declaration to `private` or remove the repository from runner admission. Actual updates through `settings.visibility` or `settings.private` continue to require prior admission removal.

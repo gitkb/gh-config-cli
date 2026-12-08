@@ -221,6 +221,9 @@ impl GitHubClient {
                     .repos
                     .iter()
                     .find(|r| r.name.eq_ignore_ascii_case(name));
+                if desired.is_some_and(|r| r.visibility.as_deref() == Some("public")) {
+                    return Err(AppError::Config(format!("Runner admission selects {name}, whose top-level visibility is public. That field is creation-only for an existing repository, but selected-private admission requires a private declaration. Set visibility: private or remove the repository from admission.")));
+                }
                 if !live.private || desired.map(written_public).transpose()?.flatten() == Some(true)
                 {
                     return Err(AppError::Config(format!("Runner admission selects {name}, which is public or is being made public. Remove it from actions.self_hosted_runners.selected_repositories before publishing it.")));
@@ -1562,5 +1565,61 @@ mod canonical_identity_tests {
             "{error}"
         );
         writes.assert_async().await;
+    }
+}
+
+#[cfg(test)]
+mod declared_visibility_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn selected_live_private_repo_with_top_level_public_visibility_is_refused() {
+        let mut server = mockito::Server::new_async().await;
+        let inventory = server
+            .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+            .with_body(r#"[{"id":7,"name":"r","private":true}]"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let writes = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrepos:\n- name: r\n  visibility: public\n", "test").expect("legacy creation-only declaration parses");
+        let error = client
+            .plan_actions_policy(&config)
+            .await
+            .expect_err("conflicting declared visibility");
+        assert!(
+            error.to_string().contains("top-level visibility is public"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("creation-only"),
+            "must not claim current sync publishes it: {error}"
+        );
+        inventory.assert_async().await;
+        writes.assert_async().await;
+    }
+
+    #[test]
+    fn top_level_visibility_keeps_legacy_creation_only_update_semantics() {
+        let config =
+            Config::from_yaml_str("org: o\nrepos:\n- name: r\n  visibility: public\n", "test")
+                .expect("config");
+        let repo = &config.repos[0];
+        let current = RepoSettings::from([(
+            "visibility".into(),
+            serde_yaml::Value::String("private".into()),
+        )]);
+        assert_eq!(written_public(repo).expect("writes"), None);
+        assert_eq!(
+            ends_public(repo, Some(&current)).expect("existing"),
+            Some(false)
+        );
+        assert_eq!(ends_public(repo, None).expect("new"), Some(true));
     }
 }
