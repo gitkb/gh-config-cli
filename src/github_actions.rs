@@ -236,7 +236,12 @@ impl GitHubClient {
             }
             match self.get_repo_settings(&repo.name).await {
                 Ok(state) if state.get("private").and_then(|v| v.as_bool()) == Some(true) => {
-                    publishes.push(&repo.name)
+                    // GitHub keeps old names as redirects after a rename. Check the
+                    // canonical live identity so an alias cannot evade admission removal.
+                    let name = state.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
+                        AppError::GitHubApi(format!("Repo {} has no canonical name", repo.name))
+                    })?;
+                    publishes.push(name.to_string());
                 }
                 Ok(_)
                 | Err(AppError::GitHubResponse {
@@ -248,13 +253,24 @@ impl GitHubClient {
         }
         if desired_admission.is_some() || !publishes.is_empty() {
             let held = self.runner_policy().await?;
+            if let Some(desired) = desired_admission {
+                for name in &publishes {
+                    if desired
+                        .selected_repositories
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(name))
+                    {
+                        return Err(AppError::Config(format!("Repo {name} is being made public through a repository name or alias while remaining selected for runners. Remove its canonical name from admission before publishing it.")));
+                    }
+                }
+            }
             if desired_admission.is_none() {
                 for name in publishes {
                     if held.enabled_repositories == RunnerAdmission::All
                         || held
                             .selected_repositories
                             .iter()
-                            .any(|n| n.eq_ignore_ascii_case(name))
+                            .any(|n| n.eq_ignore_ascii_case(&name))
                     {
                         return Err(AppError::Config(format!("Repo {name} is being made public while repository-level runners are allowed. Declare a runner admission policy that removes it before changing visibility.")));
                     }
@@ -623,6 +639,21 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             .find(|r| r.name.eq_ignore_ascii_case(&repo.name))
             .and_then(|r| r.actions.clone());
     }
+    // A declaration for a repository not created yet (or deleted remotely) is
+    // still security intent. Do not drop the entire entry while exporting live state.
+    for declared in file
+        .repos
+        .iter()
+        .filter(|r| r.actions.as_ref().is_some_and(|a| a.is_managed()))
+    {
+        if !config
+            .repos
+            .iter()
+            .any(|r| r.name.eq_ignore_ascii_case(&declared.name))
+        {
+            config.repos.push(declared.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -790,7 +821,7 @@ mod tests {
         let _repo = get(
             &mut server,
             "/repos/o/r",
-            json!({"id": 7, "private": true, "visibility": "private"}),
+            json!({"id": 7, "name":"r", "private": true, "visibility": "private"}),
         )
         .await;
         let _runners = get(
@@ -829,7 +860,7 @@ mod tests {
             let _repo = get(
                 &mut server,
                 "/repos/o/r",
-                json!({"id": 7, "private": true, "visibility": "private", "archived": false}),
+                json!({"id": 7, "name":"r", "private": true, "visibility": "private", "archived": false}),
             )
             .await;
             let _runners = get(
@@ -1428,6 +1459,19 @@ mod review_regressions {
         assert_eq!(remote.repos[0].actions, declared.repos[0].actions);
     }
 
+    #[test]
+    fn export_retains_declared_policy_for_a_missing_or_not_yet_created_repo() {
+        let declared = Config::from_yaml_str("org: o\nrepos:\n- name: future\n  visibility: private\n  actions: {default_workflow_permissions: read}\n", "test").expect("declared");
+        let mut remote = Config::from_yaml_str("org: o\n", "test").expect("empty inventory");
+        preserve_declared_policy(&mut remote, Some(&declared));
+        assert_eq!(remote.repos.len(), 1);
+        assert_eq!(remote.repos[0].name, "future");
+        assert_eq!(remote.repos[0].visibility.as_deref(), Some("private"));
+        assert_eq!(remote.repos[0].actions, declared.repos[0].actions);
+        Config::from_yaml_str(&serde_yaml::to_string(&remote).expect("export"), "export")
+            .expect("preserved export loads");
+    }
+
     #[tokio::test]
     async fn inactive_runner_workflow_selections_do_not_cause_permanent_drift() {
         let mut server = mockito::Server::new_async().await;
@@ -1437,5 +1481,55 @@ mod review_regressions {
             .diff_security(config.path().to_str().expect("path"))
             .await
             .expect("inactive selection is ignored by GitHub"));
+    }
+}
+
+#[cfg(test)]
+mod canonical_identity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_renamed_repository_alias_cannot_bypass_admission_removal() {
+        let mut server = mockito::Server::new_async().await;
+        let _inventory = server
+            .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+            .with_body(r#"[{"id":7,"name":"canonical","private":true}]"#)
+            .create_async()
+            .await;
+        let _alias = server
+            .mock("GET", "/repos/o/old-name")
+            .with_body(r#"{"id":7,"name":"canonical","private":true,"visibility":"private"}"#)
+            .create_async()
+            .await;
+        let _policy = server
+            .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+            .with_body(r#"{"enabled_repositories":"selected"}"#)
+            .create_async()
+            .await;
+        let _selected = server
+            .mock(
+                "GET",
+                "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+            )
+            .with_body(r#"{"total_count":1,"repositories":[{"id":7,"name":"canonical"}]}"#)
+            .create_async()
+            .await;
+        let writes = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [canonical]}\nrepos:\n- name: old-name\n  settings: {visibility: public}\n", "test").expect("config");
+        let error = client
+            .plan_actions_policy(&config)
+            .await
+            .expect_err("canonical identity remains admitted");
+        assert!(
+            error.to_string().contains("canonical name from admission"),
+            "{error}"
+        );
+        writes.assert_async().await;
     }
 }
