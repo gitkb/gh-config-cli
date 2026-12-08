@@ -408,6 +408,20 @@ impl Config {
             if repo.name.trim().is_empty() || config.repos.iter().take(i).any(|r| r.name.eq_ignore_ascii_case(&repo.name)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}]: repository names must be nonempty and unique ignoring case")));
             }
+            if let Some(rename) = repo.settings.get("name") {
+                // Sync processes entries in order. A rename must not make a later
+                // entry address an identity that its preflight reads never saw.
+                // Refuse nonliteral targets too: GitHub can normalize them into
+                // another configured name before applying later settings.
+                let target = rename.as_str().filter(|name| !name.is_empty() && *name != "." && *name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
+                    .ok_or_else(|| crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target settings.name must be a literal repository name without an owner or path", repo.name)))?;
+                if config.repos.iter().enumerate().any(|(j, r)| j != i && r.name.eq_ignore_ascii_case(target)) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target `{target}` is also configured as a repository; perform the rename and subsequent operations in separate syncs", repo.name)));
+                }
+                if config.repos.iter().take(i).any(|r| r.settings.get("name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case(target))) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target `{target}` is shared by multiple repositories; perform renames in separate syncs", repo.name)));
+                }
+            }
             if let Some(actions) = &repo.actions {
                 if ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|k| repo.settings.contains_key(*k)) {
                     return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions", repo.name)));
@@ -905,6 +919,38 @@ mod actions_security_tests {
 #[cfg(test)]
 mod policy_conflict_tests {
     use super::*;
+
+    #[test]
+    fn sequential_rename_cannot_publish_an_admitted_private_repository() {
+        let text = "org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [source]}\nrepos:\n- name: source\n  settings: {name: destination}\n- name: destination\n  settings: {visibility: public}\n";
+        let error = Config::from_yaml_str(text, "test").expect_err("reject before live reads or writes");
+        assert!(error.to_string().contains("rename target"), "{error}");
+        assert!(error.to_string().contains("also configured"), "{error}");
+    }
+
+    #[test]
+    fn rename_identity_conflicts_are_refused_but_standalone_renames_remain_supported() {
+        for repos in [
+            "[{name: source, settings: {name: DeStInAtIoN}}, {name: destination}]",
+            "[{name: destination, settings: {visibility: public}}, {name: source, settings: {name: destination}}]",
+            "[{name: source, settings: {name: middle}}, {name: middle, settings: {name: destination}}]",
+            "[{name: source, settings: {name: destination}}, {name: other, settings: {name: DESTINATION}}]",
+            "[{name: source, settings: {name: 'destination with spaces'}}]",
+            "[{name: source, settings: {name: 123}}]",
+            "[{name: source, settings: {name: '../destination'}}]",
+        ] {
+            let error = Config::from_yaml_str(&format!("org: o\nrepos: {repos}\n"), "test").expect_err("ambiguous rename");
+            assert!(error.to_string().contains("rename target"), "{error}");
+        }
+        for repos in [
+            "[{name: source, settings: {name: destination}}]",
+            "[{name: source, settings: {name: SOURCE}}]",
+            "[{name: source, settings: {name: destination}}, {name: unrelated, settings: {visibility: public}}]",
+            "[{name: source, settings: {name: destination}}, {name: unrelated, settings: {name: another-destination}}]",
+        ] {
+            Config::from_yaml_str(&format!("org: o\nrepos: {repos}\n"), "test").expect("independent rename");
+        }
+    }
 
     #[test]
     fn duplicate_repositories_and_ambiguous_workflow_policy_are_refused_before_planning() {
