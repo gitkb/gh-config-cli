@@ -1166,27 +1166,11 @@ impl GitHubClient {
                      let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
                      for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                  }
-                 // Only write settings actually fetched/relevant (potentially limited set here)
-                 if !repo.settings.is_empty() {
-                       yaml_content.push_str("  settings:\n");
-                       // Example: Write only specific known settings for cleaner output
-                       let keys_to_write = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge", ARCHIVED, ALLOW_AUTO_MERGE, ACCESS_LEVEL];
-                       let mut setting_keys: Vec<_> = repo.settings.keys().collect();
-                       setting_keys.sort(); // Sort keys within settings
-                       for key in setting_keys {
-                           if keys_to_write.contains(&key.as_str()) {
-                             if let Some(value) = repo.settings.get(key) {
-                                let val_str = serde_yaml::to_string(value).unwrap_or_default().trim().to_string();
-                                // Basic indentation and handling for simple values
-                                yaml_content.push_str(&format!("    {}: {}\n", key, val_str));
-                              }
-                           }
-                       }
-                 } else {
-                      // Still ensure settings key exists if empty
-                      yaml_content.push_str("  settings: {}\n");
-                 }
-
+                 // Generated live settings are already filtered by the reader. A retained
+                 // declaration may hold other supported settings: serialize the complete map,
+                 // including nested and multiline values, without silently dropping intent.
+                 let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("settings", &repo.settings)]))?;
+                 for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
 
                  if let Some(visibility) = &repo.visibility {
                      yaml_content.push_str(&format!("  visibility: {}\n", visibility));
@@ -1220,9 +1204,9 @@ impl GitHubClient {
                         yaml_content.push_str(&format!("    mode: {}\n", bypass.mode.as_str()));
                     }
                 }
-                // Add branch protections if needed
                 if !repo.branch_protections.is_empty() {
-                    // Serialize properly
+                    let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("branch_protections", &repo.branch_protections)]))?;
+                    for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                 }
              }
              yaml_content.push_str("\n");

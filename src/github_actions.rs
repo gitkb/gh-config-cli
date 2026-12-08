@@ -1473,6 +1473,37 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn actual_export_round_trips_all_settings_of_a_retained_repository() {
+        let mut server = mockito::Server::new_async().await;
+        let _defaults = get(
+            &mut server,
+            "/orgs/o/actions/permissions/workflow",
+            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+        )
+        .await;
+        let _teams = get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await;
+        let _repos = get(&mut server, "/orgs/o/repos?per_page=100", json!([])).await;
+        let _members = get(&mut server, "/orgs/o/members?per_page=100", json!([])).await;
+        let text = "org: o\nrepos:\n- name: pending\n  visibility: private\n  actions: {default_workflow_permissions: read}\n  settings:\n    delete_branch_on_merge: true\n    description: |\n      first line\n      second line\n    security_and_analysis:\n      secret_scanning: {status: enabled}\n  branch_protections:\n  - {pattern: main, enforce_admins: true, allow_deletions: false, allow_force_pushes: false}\n";
+        let declared = Config::from_yaml_str(text, "declared").expect("declared config");
+        let saved = file(text);
+        let path = saved.path().to_str().expect("path");
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("actual export");
+        let exported = Config::from_file_with_defaults(path, None).expect("reload written YAML");
+        assert_eq!(exported.repos.len(), 1);
+        assert_eq!(exported.repos[0].settings, declared.repos[0].settings);
+        assert_eq!(exported.repos[0].actions, declared.repos[0].actions);
+        assert_eq!(exported.repos[0].visibility, declared.repos[0].visibility);
+        assert_eq!(
+            exported.repos[0].branch_protections,
+            declared.repos[0].branch_protections
+        );
+    }
+
+    #[tokio::test]
     async fn inactive_runner_workflow_selections_do_not_cause_permanent_drift() {
         let mut server = mockito::Server::new_async().await;
         let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":["o/r/.github/workflows/old.yml@main"]}]})).await;
