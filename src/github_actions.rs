@@ -42,6 +42,9 @@ impl LiveGroup {
 }
 
 fn normalized_policy(mut policy: SelfHostedRunners) -> SelfHostedRunners {
+    for name in &mut policy.selected_repositories {
+        name.make_ascii_lowercase();
+    }
     policy
         .selected_repositories
         .sort_by_key(|n| n.to_ascii_lowercase());
@@ -145,11 +148,20 @@ impl GitHubClient {
                 self.org
             ))
             .await?;
-        serde_json::from_value(json!({
-            "default_workflow_permissions": state["default_workflow_permissions"],
-            "can_approve_pull_request_reviews": state["can_approve_pull_request_reviews"],
-        }))
-        .map_err(AppError::Json)
+        Ok(WorkflowSettings {
+            default_workflow_permissions: Some(serde_json::from_value(
+                state["default_workflow_permissions"].clone(),
+            )?),
+            can_approve_pull_request_reviews: Some(
+                state["can_approve_pull_request_reviews"]
+                    .as_bool()
+                    .ok_or_else(|| {
+                        AppError::GitHubApi(format!(
+                            "Repo {repo}: missing can_approve_pull_request_reviews"
+                        ))
+                    })?,
+            ),
+        })
     }
 
     /// Preflight *all* security policy reads and validation before performing any writes.
@@ -319,9 +331,15 @@ impl GitHubClient {
             }
         }
         for repo in &config.repos {
-            if let Some(desired) = &repo.actions {
+            if let Some(desired) = repo.actions.as_ref().filter(|a| a.is_managed()) {
                 let held = self.workflow_settings(&repo.name).await?;
-                if held != *desired {
+                let changed = desired
+                    .default_workflow_permissions
+                    .is_some_and(|v| Some(v) != held.default_workflow_permissions)
+                    || desired
+                        .can_approve_pull_request_reviews
+                        .is_some_and(|v| Some(v) != held.can_approve_pull_request_reviews);
+                if changed {
                     plan.push(PolicyChange {
                         method: Method::PUT,
                         url: format!(
@@ -337,6 +355,19 @@ impl GitHubClient {
                         ),
                     });
                 }
+            }
+        }
+        if let Some(desired) = &config.actions {
+            let held = self.read_org_actions().await?;
+            if held.default_workflow_permissions != desired.default_workflow_permissions
+                || held.can_approve_pull_request_reviews != desired.can_approve_pull_request_reviews
+            {
+                plan.push(PolicyChange {
+                    method: Method::PUT,
+                    url: format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org),
+                    body: json!({"default_workflow_permissions": desired.default_workflow_permissions, "can_approve_pull_request_reviews": desired.can_approve_pull_request_reviews}),
+                    description: format!("set {} organization workflow-token defaults", self.org),
+                });
             }
         }
         Ok((plan, unmanaged))
@@ -373,24 +404,12 @@ impl GitHubClient {
     pub async fn diff_security(&self, config_path: &str) -> AppResult<bool> {
         let config = Config::from_file_with_defaults(config_path, None)?;
         let (plan, unmanaged) = self.plan_actions_policy(&config).await?;
-        let mut drift = !plan.is_empty() || !unmanaged.is_empty();
+        let drift = !plan.is_empty() || !unmanaged.is_empty();
         for warning in unmanaged {
             println!("{warning}");
         }
         for change in plan {
             println!("Security drift: would {}", change.description);
-        }
-        if let Some(desired) = &config.actions {
-            let held = self.read_org_actions().await?;
-            if held.default_workflow_permissions != desired.default_workflow_permissions
-                || held.can_approve_pull_request_reviews != desired.can_approve_pull_request_reviews
-            {
-                drift = true;
-                println!(
-                    "Security drift: {} organization workflow-token defaults differ",
-                    self.org
-                );
-            }
         }
         if !drift {
             println!("Declared Actions security policies match GitHub.");
@@ -473,9 +492,18 @@ impl GitHubClient {
                 .iter()
                 .find(|r| r.name == repo.name)
                 .and_then(|r| r.actions.as_ref())
+                .filter(|a| a.is_managed())
             {
                 repo.actions = Some(match self.workflow_settings(&repo.name).await {
-                    Ok(settings) => settings,
+                    Ok(mut settings) => {
+                        if declared.default_workflow_permissions.is_none() {
+                            settings.default_workflow_permissions = None;
+                        }
+                        if declared.can_approve_pull_request_reviews.is_none() {
+                            settings.can_approve_pull_request_reviews = None;
+                        }
+                        settings
+                    }
                     Err(e) => {
                         error!("Unable to read {} workflow defaults: {e}", repo.name);
                         unread.push(format!("{} workflow defaults", repo.name));
@@ -583,6 +611,12 @@ mod tests {
     #[tokio::test]
     async fn private_selection_approval_groups_and_repo_tokens_are_planned_read_only() {
         let mut server = Server::new_async().await;
+        let _org_defaults = get(
+            &mut server,
+            WORKFLOW,
+            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+        )
+        .await;
         let _repo = get(&mut server, "/repos/o/r", json!({"id": 7, "private": true})).await;
         let _runners = get(&mut server, RUNNERS, json!({"enabled_repositories": "all"})).await;
         let _approval = get(
@@ -878,5 +912,93 @@ mod tests {
             .diff_security(path)
             .await
             .expect("must report live drift"));
+    }
+}
+
+#[cfg(test)]
+mod partial_repo_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omitted_repo_token_fields_are_not_compared_written_or_imported() {
+        let mut server = mockito::Server::new_async().await;
+        let endpoint = "/repos/o/r/actions/permissions/workflow";
+        let live = server.mock("GET", endpoint)
+            .with_body(r#"{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}"#)
+            .create_async().await;
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        let config = Config::from_yaml_str(
+            "org: o\nrepos:\n- name: r\n  actions: {can_approve_pull_request_reviews: false}\n",
+            "test",
+        )
+        .expect("partial settings");
+        let (plan, unmanaged) = client.plan_actions_policy(&config).await.expect("plan");
+        assert!(unmanaged.is_empty());
+        assert_eq!(plan.len(), 1);
+        assert_eq!(
+            plan[0].body,
+            json!({"can_approve_pull_request_reviews":false})
+        );
+        let mut remote = config.clone();
+        let mut unread = Vec::new();
+        client
+            .populate_actions_policy(&mut remote, Some(&config), &mut unread)
+            .await
+            .expect("populate");
+        let fields = remote.repos[0].actions.as_ref().expect("settings");
+        assert!(fields.default_workflow_permissions.is_none());
+        assert_eq!(fields.can_approve_pull_request_reviews, Some(true));
+        live.remove_async().await;
+        let _matching = server.mock("GET", endpoint).with_body(r#"{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}"#).create_async().await;
+        assert!(
+            client
+                .plan_actions_policy(&config)
+                .await
+                .expect("same approval")
+                .0
+                .is_empty(),
+            "an omitted default permission must not cause a write"
+        );
+        let empty = Config::from_yaml_str("org: o\nrepos:\n- name: r\n  actions: {}\n", "test")
+            .expect("empty actions");
+        assert!(
+            empty.repos[0].actions.is_none(),
+            "empty policy must normalize to unmanaged"
+        );
+        assert!(client
+            .plan_actions_policy(&empty)
+            .await
+            .expect("unmanaged")
+            .0
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_org_defaults_prevent_all_policy_writes() {
+        let mut server = mockito::Server::new_async().await;
+        let _groups = server.mock("GET", "/orgs/o/actions/runner-groups?per_page=100")
+            .with_body(r#"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]}"#).create_async().await;
+        let _denied = server
+            .mock("GET", "/orgs/o/actions/permissions/workflow")
+            .with_status(403)
+            .with_body("Forbidden")
+            .create_async()
+            .await;
+        let writes = server
+            .mock("PATCH", "/orgs/o/actions/runner-groups/1")
+            .expect(0)
+            .create_async()
+            .await;
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        let config = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n", "test").expect("config");
+        assert!(client
+            .plan_actions_policy(&config)
+            .await
+            .expect_err("read denial")
+            .to_string()
+            .contains("403"));
+        writes.assert_async().await;
     }
 }

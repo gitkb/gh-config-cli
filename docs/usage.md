@@ -57,7 +57,7 @@ runner_groups:                            # (optional) Only these existing group
 
 repos:                            # (list) Repository configurations
   - name: my-repo                 # (string) Repository name
-    actions:                      # (optional) This repository's workflow-token defaults
+    actions:                      # (optional) This repository's workflow-token defaults (each field optional)
       default_workflow_permissions: read
       can_approve_pull_request_reviews: false
     settings:                     # (map) GitHub repo settings from the API mapping (see below)
@@ -229,6 +229,8 @@ Omitted security blocks produce no additional security API calls during `sync`. 
 
 Runner admission selects existing private repositories by name and resolves their current IDs through GitHub. Unknown repositories, public selections, and selections that this config makes public fail before any writes. When this config publishes an existing private repository, it must first remove that repository from admission; an admission write failure prevents the visibility change. A matching policy does not rewrite the allowlist. Repository-level runners remain a separate access boundary from organization runner groups.
 
-Changing `all` admission to `selected` requires GitHub's policy write before its allowlist write; during that transition repository-level runner admission is temporarily empty. Existing private CI may wait for new runner registration until the allowlist is installed. Any write error stops the command without broadening access. New repositories must be created before they can enter an explicit runner allowlist. An allowlisted repository made public outside this tool will be rejected at the next validation; enforce the visibility transition through reviewed configuration and monitor the security guard.
+Changing `all` admission to `selected` requires GitHub's policy write before its allowlist write; these are sequential GitHub API writes, not an atomic transaction. Existing private CI may wait for new runner registration until the allowlist is installed. Any write error stops the command without broadening access. New repositories must be created before they can enter an explicit runner allowlist. An allowlisted repository made public outside this tool will be rejected at the next validation; enforce the visibility transition through reviewed configuration and monitor the security guard.
 
 Read permissions: organization administration for fork approval/repository-runner policy and organization self-hosted runners for runner groups; repository administration for per-repository token defaults. Apply needs the corresponding write permissions. Do not grant these to untrusted PR execution.
+
+Each field of `repos[].actions` is optional. For example, `actions: {can_approve_pull_request_reviews: false}` changes that repository's approval permission while preserving its current default token permission. Omitted fields are not written or compared, and `actions: {}` is unmanaged.

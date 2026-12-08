@@ -200,8 +200,18 @@ pub struct OrgActions {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowSettings {
-    pub default_workflow_permissions: WorkflowPermissions,
-    pub can_approve_pull_request_reviews: bool,
+    /// Omitted: preserve this repository's current workflow-token permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_workflow_permissions: Option<WorkflowPermissions>,
+    /// Omitted: preserve whether workflows may create and approve pull requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_approve_pull_request_reviews: Option<bool>,
+}
+
+impl WorkflowSettings {
+    pub fn is_managed(&self) -> bool {
+        self.default_workflow_permissions.is_some() || self.can_approve_pull_request_reviews.is_some()
+    }
 }
 
 /// GitHub's fork PR contributor approval policies.
@@ -389,8 +399,11 @@ impl Config {
 
     fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
         // Unknown or misplaced keys are refused, naming the file, where the key is and the keys allowed there.
-        let config: Config = serde_path_to_error::deserialize(main_config)
+        let mut config: Config = serde_path_to_error::deserialize(main_config)
             .map_err(|e| crate::error::AppError::Config(format!("{main_path}: {}: {}", e.path(), e.inner())))?;
+        for repo in &mut config.repos {
+            if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
+        }
         for (i, label) in config.default_labels.iter().enumerate() {
             let problem = if label.name.trim().is_empty() {
                 Some("a label needs a name.".to_string())
@@ -429,7 +442,7 @@ impl Config {
                 return Err(crate::error::AppError::Config(format!("{main_path}: actions.self_hosted_runners: selected_repositories requires enabled_repositories: selected")));
             }
             for (i, name) in policy.selected_repositories.iter().enumerate() {
-                if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) || policy.selected_repositories.iter().take(i).any(|n| n.eq_ignore_ascii_case(name)) {
+                if name.is_empty() || name == "." || name == ".." || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) || policy.selected_repositories.iter().take(i).any(|n| n.eq_ignore_ascii_case(name)) {
                     return Err(crate::error::AppError::Config(format!("{main_path}: actions.self_hosted_runners.selected_repositories[{i}]: use unique repository names without an owner or path")));
                 }
             }
@@ -853,7 +866,7 @@ mod actions_security_tests {
         assert!(omitted.actions.is_none() && omitted.runner_groups.is_none() && omitted.repos[0].actions.is_none());
         let good = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [internal]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: public-project\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n", "test").expect("security config");
         assert_eq!(good.actions.expect("actions").approval_policy, Some(ForkApprovalPolicy::AllExternalContributors));
-        assert_eq!(good.repos[0].actions.as_ref().expect("repo actions").default_workflow_permissions, WorkflowPermissions::Read);
+        assert_eq!(good.repos[0].actions.as_ref().expect("repo actions").default_workflow_permissions, Some(WorkflowPermissions::Read));
         for (policy, error) in [
             ("{enabled_repositories: all}", "unrestricted"),
             ("{enabled_repositories: none, selected_repositories: [r]}", "requires"),

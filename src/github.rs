@@ -573,25 +573,6 @@ impl GitHubClient {
         serde_json::from_value(fields).map_err(|e| AppError::GitHubApi(format!("Unexpected response from {}: {}", url, e)))
     }
 
-    /// Makes the org's Actions workflow settings `actions`, writing only when they differ.
-    async fn sync_org_actions(&self, actions: &OrgActions, dry_run: bool) -> AppResult<()> {
-        let held = self.read_org_actions().await?;
-        if held.default_workflow_permissions == actions.default_workflow_permissions && held.can_approve_pull_request_reviews == actions.can_approve_pull_request_reviews {
-            return Ok(());
-        }
-        let describe = |a: &OrgActions| {
-            format!("default_workflow_permissions: {}, can_approve_pull_request_reviews: {}", a.default_workflow_permissions.as_str(), a.can_approve_pull_request_reviews)
-        };
-        if dry_run {
-            println!("[Dry Run] Would set the Actions workflow settings of {} to {} (now {})", self.org, describe(actions), describe(&held));
-            return Ok(());
-        }
-        let url = format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org);
-        self.send_put(&url, Some(json!({"default_workflow_permissions": actions.default_workflow_permissions, "can_approve_pull_request_reviews": actions.can_approve_pull_request_reviews}))).await?;
-        info!("Actions workflow settings of {} now: {}", self.org, describe(actions));
-        Ok(())
-    }
-
     /// Makes the repo's `Require CI` ruleset require exactly `repo.required_checks`, with exactly
     /// `repo.required_checks_bypass` allowed past them. A repo with no checks is left alone.
     async fn sync_required_checks(&self, repo: &Repo, teams: &TeamIds, dry_run: bool) -> AppResult<()> {
@@ -1115,7 +1096,7 @@ impl GitHubClient {
             Err(e) => return Err(e),
         };
         let (mut config, unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
-        actions::preserve_declared_policy(&mut config, file.as_ref());  // Make sure to call an unfiltered version
+        actions::preserve_declared_policy(&mut config, file.as_ref());
         if !unread.is_empty() {
             println!("Not read, so these keep what the file has for them: {}", unread.join(", "));
         }
@@ -1527,9 +1508,6 @@ impl GitHubClient {
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
         self.apply_actions_policy(actions_plan, dry_run).await?;
-        if let Some(actions) = &config.actions {
-            self.sync_org_actions(actions, dry_run).await?;
-        }
         for team in &config.teams {
             info!("Processing team: {}", team.name);
             self.create_team(team, dry_run).await?;
@@ -1674,7 +1652,8 @@ impl GitHubClient {
         }
         for cfg in [&mut diff_local_config, &mut diff_github_config] {
             if let Some(policy) = cfg.actions.as_mut().and_then(|a| a.self_hosted_runners.as_mut()) {
-                policy.selected_repositories.sort_by_key(|n| n.to_ascii_lowercase());
+                for name in &mut policy.selected_repositories { name.make_ascii_lowercase(); }
+                policy.selected_repositories.sort();
             }
             if let Some(groups) = cfg.runner_groups.as_mut() {
                 groups.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2626,6 +2605,9 @@ assignments:
     #[tokio::test]
     async fn visibility_changes_are_checked_up_front_and_ordered_before_the_access_level() {
         let mut server = mockito::Server::new_async().await;
+        // Publishing a private repo now verifies repository-runner admission first.
+        let _runner_policy = server.mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+            .with_body(r#"{"enabled_repositories":"none"}"#).create_async().await;
         let private = |level: &str| json!({"private": true, "visibility": "private", ACCESS_LEVEL: level});
         // `by_private` and `by_visibility` are public, so they have no access level to read: none is mocked.
         let repos = [("by_private", json!({})), ("by_visibility", json!({})), ("closing", private("organization")), ("quiet", private("none"))];
