@@ -521,6 +521,14 @@ impl GitHubClient {
                     {
                         return Err(AppError::GitHubApi(format!("Repo {}: publication metadata does not verify ownership by {}; refusing a transferred or unverifiable repository", repo.name, self.org)));
                     }
+                    // Internal repositories also have private:true. A proven
+                    // internal-to-internal no-op does not widen runner access.
+                    if writes_internal
+                        && state.get("visibility").and_then(|value| value.as_str())
+                            == Some("internal")
+                    {
+                        continue;
+                    }
                     publishes.push(name.to_string());
                 }
                 Err(AppError::GitHubResponse {
@@ -3126,6 +3134,52 @@ mod review_regressions {
         page.assert_async().await;
         repeated.assert_async().await;
         publication.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn unchanged_internal_visibility_skips_admission_but_private_and_unknown_transitions_do_not(
+    ) {
+        for visibility in [Some("internal"), Some("private"), None, Some("public")] {
+            let mut server = mockito::Server::new_async().await;
+            let mut metadata =
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false});
+            if let Some(visibility) = visibility {
+                metadata["visibility"] = json!(visibility);
+            }
+            let _metadata = server
+                .mock("GET", "/repos/o/r")
+                .with_body(metadata.to_string())
+                .create_async()
+                .await;
+            let guarded = visibility != Some("internal");
+            let policy = server
+                .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                .with_body(r#"{"enabled_repositories":"all"}"#)
+                .expect(if guarded { 2 } else { 0 })
+                .create_async()
+                .await;
+            let patch = server
+                .mock("PATCH", "/repos/o/r")
+                .expect(0)
+                .create_async()
+                .await;
+            let config = file("org: o\nrepos:\n- name: r\n  settings: {visibility: internal}\n");
+            let path = config.path().to_str().expect("path");
+            let result = client(&server).sync(path, false).await;
+            let drift = client(&server).diff_security(path).await;
+            if guarded {
+                assert!(result
+                    .expect_err("possible widening still guarded")
+                    .to_string()
+                    .contains("before changing visibility"));
+                assert!(drift.is_err());
+            } else {
+                result.expect("known internal visibility is unchanged");
+                assert!(!drift.expect("known internal security match"));
+            }
+            policy.assert_async().await;
+            patch.assert_async().await;
+        }
     }
 
     #[tokio::test]
