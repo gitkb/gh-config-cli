@@ -12,9 +12,11 @@ use tokio::{
 
 const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETRIES: u32 = 3;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct GitHubHttp {
-    client: Client,
+    client: Result<Client, reqwest::Error>,
     token: String,
     // Held through retries so another request cannot bypass a rate-limit cooldown.
     last_write: Mutex<Option<Instant>>,
@@ -22,8 +24,17 @@ pub(crate) struct GitHubHttp {
 
 impl GitHubHttp {
     pub(crate) fn new(token: &str) -> Self {
+        Self::with_timeouts(token, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    fn with_timeouts(token: &str, connect_timeout: Duration, request_timeout: Duration) -> Self {
         Self {
-            client: Client::new(),
+            // Keep construction fallible without changing the existing public client
+            // constructor or panicking if TLS/client setup fails.
+            client: Client::builder()
+                .connect_timeout(connect_timeout)
+                .timeout(request_timeout)
+                .build(),
             token: token.into(),
             last_write: Mutex::new(None),
         }
@@ -44,6 +55,9 @@ impl GitHubHttp {
                 "A nonempty URL and valid GitHub token are required".into(),
             ));
         }
+        let client = self.client.as_ref().map_err(|e| {
+            AppError::GitHubApi(format!("Unable to initialize GitHub HTTP client: {e}"))
+        })?;
         let mut last_write = self.last_write.lock().await;
         let writes = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
         for attempt in 0..=MAX_RETRIES {
@@ -52,8 +66,7 @@ impl GitHubHttp {
                     sleep_until(last + WRITE_INTERVAL).await;
                 }
             }
-            let mut request = self
-                .client
+            let mut request = client
                 .request(method.clone(), url)
                 .bearer_auth(&self.token)
                 .header("Accept", accept)
@@ -385,5 +398,49 @@ mod tests {
         for pair in requests.windows(2) {
             assert!(pair[1].0.duration_since(pair[0].0) >= WRITE_INTERVAL);
         }
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn a_stalled_response_times_out_without_retrying_or_blocking_the_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let peer = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept");
+            // Keeping the accepted socket open reproduces a server that never
+            // sends response headers; a configured HTTP deadline must end it.
+            sleep(Duration::from_millis(150)).await;
+        });
+        let client = GitHubHttp::with_timeouts(
+            "test-token",
+            Duration::from_millis(50),
+            Duration::from_millis(30),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.request(Method::GET, &url, "application/vnd.github+json", None),
+        )
+        .await
+        .expect("bounded transport");
+        let error = result.expect_err("stalled response must time out");
+        assert!(
+            matches!(error, AppError::Http(ref e) if e.is_timeout()),
+            "{error}"
+        );
+        // A timeout must release the serialized-request gate and must not enter
+        // rate-limit backoff or retry an ambiguous write/read automatically.
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.request(Method::GET, &url, "application/vnd.github+json", None),
+        )
+        .await
+        .expect("gate released");
+        assert!(second.is_err());
+        peer.await.expect("peer");
     }
 }

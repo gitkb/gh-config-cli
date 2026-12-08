@@ -18,6 +18,13 @@ pub(super) struct PolicyChange {
 }
 
 #[derive(Debug, Deserialize)]
+struct AdmissionRepo {
+    id: u64,
+    name: String,
+    private: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct LiveGroup {
     id: u64,
     name: String,
@@ -176,25 +183,32 @@ impl GitHubClient {
             .as_ref()
             .and_then(|a| a.self_hosted_runners.as_ref());
         let mut selected_ids = Vec::new();
-        if let Some(policy) = desired_admission {
+        if let Some(policy) = desired_admission.filter(|p| !p.selected_repositories.is_empty()) {
+            // One complete, paginated live inventory replaces one detail request per
+            // selected repo. A partial-permission inventory cannot admit a missing repo.
+            let inventory: Vec<AdmissionRepo> = self
+                .get_all(&format!(
+                    "{}/orgs/{}/repos?type=all&per_page=100",
+                    self.api_url, self.org
+                ))
+                .await?;
             for name in &policy.selected_repositories {
-                let state = self
-                    .actions_value(&format!("/repos/{}/{name}", self.org))
-                    .await?;
-                let private = state["private"].as_bool().ok_or_else(|| {
-                    AppError::GitHubApi(format!("Repo {name} has no private flag"))
-                })?;
+                let matches: Vec<_> = inventory
+                    .iter()
+                    .filter(|r| r.name.eq_ignore_ascii_case(name))
+                    .collect();
+                let [live] = matches.as_slice() else {
+                    return Err(AppError::Config(format!("Runner admission selects {name}, which is missing, inaccessible, or ambiguous in the live organization inventory")));
+                };
                 let desired = config
                     .repos
                     .iter()
                     .find(|r| r.name.eq_ignore_ascii_case(name));
-                if !private || desired.map(written_public).transpose()?.flatten() == Some(true) {
+                if !live.private || desired.map(written_public).transpose()?.flatten() == Some(true)
+                {
                     return Err(AppError::Config(format!("Runner admission selects {name}, which is public or is being made public. Remove it from actions.self_hosted_runners.selected_repositories before publishing it.")));
                 }
-                let id = state["id"]
-                    .as_u64()
-                    .ok_or_else(|| AppError::GitHubApi(format!("Repo {name} has no id")))?;
-                selected_ids.push(id);
+                selected_ids.push(live.id);
             }
         }
         // Also protect visibility changes when this config does not manage runner admission.
@@ -617,7 +631,12 @@ mod tests {
             json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
         )
         .await;
-        let _repo = get(&mut server, "/repos/o/r", json!({"id": 7, "private": true})).await;
+        let _repo = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([{"id": 7, "name":"r", "private": true}]),
+        )
+        .await;
         let _runners = get(&mut server, RUNNERS, json!({"enabled_repositories": "all"})).await;
         let _approval = get(
             &mut server,
@@ -662,9 +681,9 @@ mod tests {
         {
             let mut server = Server::new_async().await;
             let _repo = server
-                .mock("GET", "/repos/o/r")
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
                 .with_status(status)
-                .with_body(json!({"id": 7, "private": private}).to_string())
+                .with_body(json!([{"id": 7, "name":"r", "private": private}]).to_string())
                 .create_async()
                 .await;
             let writes = server
@@ -801,7 +820,12 @@ mod tests {
     #[tokio::test]
     async fn matching_declared_policies_are_not_rewritten() {
         let mut server = Server::new_async().await;
-        let _repo = get(&mut server, "/repos/o/r", json!({"id": 7, "private": true})).await;
+        let _repo = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([{"id": 7, "name":"r", "private": true}]),
+        )
+        .await;
         let _policy = get(
             &mut server,
             RUNNERS,
@@ -1000,5 +1024,80 @@ mod partial_repo_tests {
             .to_string()
             .contains("403"));
         writes.assert_async().await;
+    }
+}
+
+#[cfg(test)]
+mod inventory_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn selected_repository_validation_uses_every_inventory_page_without_detail_requests() {
+        let mut server = mockito::Server::new_async().await;
+        let page1 = server
+            .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+            .with_header(
+                "link",
+                &format!(
+                    "<{}/orgs/o/repos?type=all&per_page=100&page=2>; rel=\"next\"",
+                    server.url()
+                ),
+            )
+            .with_body(r#"[{"id":1,"name":"first","private":true}]"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let page2 = server
+            .mock("GET", "/orgs/o/repos?type=all&per_page=100&page=2")
+            .with_body(r#"[{"id":2,"name":"second","private":true}]"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let _policy = server
+            .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+            .with_body(r#"{"enabled_repositories":"none"}"#)
+            .create_async()
+            .await;
+        let _workflow = server.mock("GET", "/orgs/o/actions/permissions/workflow")
+            .with_body(r#"{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}"#).create_async().await;
+        let no_details = server
+            .mock("GET", mockito::Matcher::Regex("^/repos/o/".into()))
+            .expect(0)
+            .create_async()
+            .await;
+        let mut client = GitHubClient::new("test-token", "o");
+        client.api_url = server.url();
+        let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [second, first]}\n", "test").expect("config");
+        let (plan, _) = client
+            .plan_actions_policy(&config)
+            .await
+            .expect("complete inventory");
+        assert_eq!(plan[1].body, json!({"selected_repository_ids":[1,2]}));
+        page1.assert_async().await;
+        page2.assert_async().await;
+        no_details.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn inventory_permission_failures_and_missing_repositories_fail_closed() {
+        for status in [200, 403] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_status(status)
+                .with_body("[]")
+                .create_async()
+                .await;
+            let writes = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let mut client = GitHubClient::new("test-token", "o");
+            client.api_url = server.url();
+            let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [missing]}\n", "test").expect("config");
+            assert!(client.plan_actions_policy(&config).await.is_err());
+            writes.assert_async().await;
+        }
     }
 }

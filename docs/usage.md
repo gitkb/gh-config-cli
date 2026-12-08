@@ -234,3 +234,5 @@ Changing `all` admission to `selected` requires GitHub's policy write before its
 Read permissions: organization administration for fork approval/repository-runner policy and organization self-hosted runners for runner groups; repository administration for per-repository token defaults. Apply needs the corresponding write permissions. Do not grant these to untrusted PR execution.
 
 Each field of `repos[].actions` is optional. For example, `actions: {can_approve_pull_request_reviews: false}` changes that repository's approval permission while preserving its current default token permission. Omitted fields are not written or compared, and `actions: {}` is unmanaged.
+
+Selected-repository validation uses one paginated organization repository inventory, rather than a detail request for every selected repository. Every selected name must still resolve to exactly one live private repository. API reads and writes have a 10-second connection timeout and 60-second total request timeout; existing bounded GitHub rate-limit retries and cooldowns remain in effect.
