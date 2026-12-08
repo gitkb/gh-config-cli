@@ -1883,7 +1883,7 @@ mod tests {
         }
         let page = |n: usize| if n == 1 { "/orgs/o/repos?per_page=100".to_string() } else { format!("/orgs/o/repos?per_page=100&page={n}") };
         for (i, (name, fields)) in repos.iter().enumerate() {
-            let mut repo = json!({"name": name, "private": false, "visibility": "public", "archived": false,
+            let mut repo = json!({"name": name, "full_name": format!("o/{name}"), "private": false, "visibility": "public", "archived": false,
                 "allow_merge_commit": false, "allow_squash_merge": true, "allow_rebase_merge": true});
             for (key, value) in fields.as_object().expect("repo fields") {
                 repo[key] = value.clone();
