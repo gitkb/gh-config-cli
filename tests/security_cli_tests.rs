@@ -98,3 +98,29 @@ fn security_guard_validates_archive_values_before_api_access() {
         );
     }
 }
+
+#[test]
+fn security_guard_rejects_unknown_visibility_without_api_access() {
+    for fragment in [
+        "visibility: unknown",
+        "visibility: false",
+        "settings: {visibility: unknown}",
+        "settings: {visibility: false}",
+        "settings: {visibility: null}",
+    ] {
+        let mut config = tempfile::NamedTempFile::new().expect("config");
+        writeln!(config, "org: example\nrepos:\n- name: r\n  {fragment}").expect("write");
+        let result = guard(
+            config.path().to_str().expect("path"),
+            Some("test-token"),
+            true,
+        )
+        .expect("run guard");
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{fragment}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

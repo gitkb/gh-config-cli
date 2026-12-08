@@ -410,6 +410,12 @@ impl Config {
             }
         }
         for (i, repo) in config.repos.iter().enumerate() {
+            if repo.visibility.as_deref().is_some_and(|visibility| !matches!(visibility, "public" | "private" | "internal")) {
+                return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}].visibility must be public, private, or internal")));
+            }
+            if repo.settings.get("visibility").is_some_and(|visibility| !matches!(visibility.as_str(), Some("public" | "private" | "internal"))) {
+                return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}].settings.visibility must be public, private, or internal")));
+            }
             if repo.name.is_empty() || repo.name == "." || repo.name == ".." || !repo.name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}]: use a literal repository name without an owner, path, or URL encoding")));
             }
@@ -938,6 +944,17 @@ mod actions_security_tests {
 #[cfg(test)]
 mod policy_conflict_tests {
     use super::*;
+
+    #[test]
+    fn repository_visibility_values_are_explicit_and_supported() {
+        for visibility in ["public", "private", "internal"] {
+            Config::from_yaml_str(&format!("org: o\nrepos:\n- name: r\n  visibility: {visibility}\n  settings: {{visibility: {visibility}}}\n"), "config").expect("supported visibility");
+        }
+        for fragment in ["visibility: unknown", "visibility: ''", "visibility: false", "settings: {visibility: unknown}", "settings: {visibility: false}", "settings: {visibility: null}"] {
+            assert!(Config::from_yaml_str(&format!("org: o\nrepos:\n- name: r\n  {fragment}\n"), "config").is_err(), "{fragment}");
+        }
+        Config::from_yaml_str("org: o\nrepos:\n- name: existing\n", "config").expect("existing repositories may omit creation-only visibility");
+    }
 
     #[test]
     fn runner_workflow_selectors_require_owner_repo_file_and_ref() {

@@ -525,8 +525,11 @@ impl GitHubClient {
     /// publish a private repo.
     async fn create_repo(&self, repo: &Repo, dry_run: bool) -> AppResult<()> {
         let visibility = repo.visibility.as_deref().ok_or_else(|| {
-            AppError::Config(format!("Repo {} doesn't exist on GitHub. Give it a `visibility` (public or private) to create it.", repo.name))
+            AppError::Config(format!("Repo {} is missing or inaccessible on GitHub. Give an explicit `visibility` (public, private, or internal) before considering creation.", repo.name))
         })?;
+        if !matches!(visibility, "public" | "private" | "internal") {
+            return Err(AppError::Config(format!("Repo {} has an unsupported creation visibility", repo.name)));
+        }
         if dry_run {
             println!("[Dry Run] Would create {} repo {}/{}, then apply its settings", visibility, self.org, repo.name);
             return Ok(());
@@ -1520,6 +1523,9 @@ impl GitHubClient {
             let mut current = match found {
                 Some(current) => current,
                 None => {
+                    if !dry_run {
+                        self.verify_creation_admission(repo, config.actions.as_ref().and_then(|actions| actions.self_hosted_runners.as_ref())).await?;
+                    }
                     self.create_repo(repo, dry_run).await?;
                     if dry_run {
                         // Nothing to read until it exists; preview deferred security policy too.

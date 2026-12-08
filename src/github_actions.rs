@@ -215,6 +215,44 @@ impl GitHubClient {
         })
     }
 
+    /// Applied admission must be observable before a newly created repository
+    /// can have a public phase. A failed readback leaves creation untouched.
+    pub(super) async fn verify_creation_admission(
+        &self,
+        repo: &Repo,
+        desired: Option<&SelfHostedRunners>,
+    ) -> AppResult<()> {
+        let visibility = repo.visibility.as_deref().ok_or_else(|| {
+            AppError::Config(format!(
+                "Repo {} needs an explicit creation visibility (public, private, or internal)",
+                repo.name
+            ))
+        })?;
+        if !matches!(visibility, "public" | "private" | "internal") {
+            return Err(AppError::Config(format!(
+                "Repo {} has an unsupported creation visibility",
+                repo.name
+            )));
+        }
+        let guarded = visibility == "public"
+            || written_public(repo)? == Some(true)
+            || visibility == "private"
+                && repo.settings.get("visibility").and_then(|v| v.as_str()) == Some("internal");
+        if !guarded {
+            return Ok(());
+        }
+        let held = self.runner_policy().await?;
+        let excluded = held.enabled_repositories != RunnerAdmission::All
+            && !held
+                .selected_repositories
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&repo.name));
+        if !excluded || desired.is_some_and(|policy| normalized_policy(policy.clone()) != held) {
+            return Err(AppError::GitHubApi(format!("Repo {}: live runner-admission readback did not confirm safe creation; repository was not created", repo.name)));
+        }
+        Ok(())
+    }
+
     async fn configured_repository_ids(
         &self,
         config: &Config,
@@ -445,13 +483,24 @@ impl GitHubClient {
         let mut publishes = Vec::new();
         let mut archived_publication_skips = std::collections::HashSet::new();
         for repo in &config.repos {
-            if written_public(repo)? != Some(true)
-                && repo.settings.get("visibility").and_then(|v| v.as_str()) != Some("internal")
+            let writes_public = written_public(repo)? == Some(true);
+            let writes_internal =
+                repo.settings.get("visibility").and_then(|v| v.as_str()) == Some("internal");
+            let public_creation = repo.visibility.as_deref() == Some("public");
+            if !writes_public
+                && !writes_internal
+                && (!public_creation
+                    || inventory
+                        .iter()
+                        .any(|r| r.name.eq_ignore_ascii_case(&repo.name)))
             {
                 continue;
             }
             match self.get_repo_settings(&repo.name).await {
-                Ok(state) if state.get("private").and_then(|v| v.as_bool()) == Some(true) => {
+                Ok(state)
+                    if (writes_public || writes_internal)
+                        && state.get("private").and_then(|v| v.as_bool()) == Some(true) =>
+                {
                     if archived(&state, &repo.name)? == Some(true)
                         && archived(&repo.settings, &repo.name)? != Some(false)
                     {
@@ -477,16 +526,19 @@ impl GitHubClient {
                 Err(AppError::GitHubResponse {
                     status: reqwest::StatusCode::NOT_FOUND,
                     ..
-                }) if repo.visibility.as_deref() == Some("private") => {
-                    // Creating privately and then publishing is still a private
-                    // visibility transition, including under live `all` admission.
-                    publishes.push(repo.name.clone());
+                }) => {
+                    // A 404 can mean absence or inaccessible metadata. It never
+                    // proves identity; if creation succeeds, however, any public
+                    // phase must already have safe owning-organization admission.
+                    match repo.visibility.as_deref() {
+                        Some("public") => publishes.push(repo.name.clone()),
+                        Some("private") if writes_public || writes_internal => publishes.push(repo.name.clone()),
+                        Some("internal") if writes_public => publishes.push(repo.name.clone()),
+                        Some("private" | "internal") => {},
+                        _ => return Err(AppError::Config(format!("Repo {} is missing or inaccessible: an explicit supported creation visibility (public, private, or internal) is required before planning its visibility transition", repo.name))),
+                    }
                 }
-                Ok(_)
-                | Err(AppError::GitHubResponse {
-                    status: reqwest::StatusCode::NOT_FOUND,
-                    ..
-                }) => {}
+                Ok(_) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1916,32 +1968,183 @@ mod review_regressions {
     }
 
     #[tokio::test]
-    async fn private_creation_then_publication_checks_live_admission_but_direct_public_creation_does_not(
-    ) {
-        for private_first in [true, false] {
+    async fn every_public_creation_phase_and_private_to_internal_transition_checks_admission() {
+        for initial in ["private", "internal", "public"] {
+            for target in [None, Some("private"), Some("internal"), Some("public")] {
+                let guarded = initial == "public"
+                    || target == Some("public")
+                    || initial == "private" && target == Some("internal");
+                let probes_creation =
+                    target == Some("public") || target == Some("internal") || initial == "public";
+                let mut server = mockito::Server::new_async().await;
+                let missing = server
+                    .mock("GET", "/repos/o/new")
+                    .with_status(404)
+                    .expect(usize::from(probes_creation))
+                    .create_async()
+                    .await;
+                let runners = server
+                    .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                    .with_body(r#"{"enabled_repositories":"all"}"#)
+                    .expect(usize::from(guarded))
+                    .create_async()
+                    .await;
+                let post = server
+                    .mock("POST", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let patch = server
+                    .mock("PATCH", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let settings = target
+                    .map(|value| format!("  settings: {{visibility: {value}}}\n"))
+                    .unwrap_or_default();
+                let text =
+                    format!("org: o\nrepos:\n- name: new\n  visibility: {initial}\n{settings}");
+                if guarded {
+                    let saved = file(&text);
+                    let error = client(&server)
+                        .sync(saved.path().to_str().expect("path"), false)
+                        .await
+                        .expect_err("unsafe creation must stop before writes");
+                    assert!(
+                        error.to_string().contains("before changing visibility"),
+                        "{initial} -> {target:?}: {error}"
+                    );
+                } else {
+                    let config = Config::from_yaml_str(&text, "config").expect("config");
+                    assert!(client(&server)
+                        .plan_actions_policy(&config)
+                        .await
+                        .expect("non-public creation has no public phase")
+                        .0
+                        .is_empty());
+                }
+                missing.assert_async().await;
+                runners.assert_async().await;
+                post.assert_async().await;
+                patch.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_creation_visibility_cannot_guess_a_public_transition_from_404() {
+        let mut server = mockito::Server::new_async().await;
+        let _missing = server
+            .mock("GET", "/repos/o/new")
+            .with_status(404)
+            .create_async()
+            .await;
+        let post = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let config = file("org: o\nrepos:\n- name: new\n  settings: {visibility: public}\n");
+        assert!(client(&server)
+            .sync(config.path().to_str().expect("path"), false)
+            .await
+            .expect_err("404 does not establish creation intent")
+            .to_string()
+            .contains("explicit supported creation visibility"));
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn public_creation_requires_applied_and_verified_admission_before_post() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for outcome in ["ok", "put_failure", "stale_readback"] {
             let mut server = mockito::Server::new_async().await;
             let _missing = server
                 .mock("GET", "/repos/o/new")
                 .with_status(404)
+                .expect(if outcome == "put_failure" { 1 } else { 2 })
                 .create_async()
                 .await;
-            let runners = server
+            let _created = server.mock("GET", "/repos/o/new").with_body(r#"{"id":7,"name":"new","full_name":"o/new","private":false,"visibility":"public","archived":false}"#).expect(usize::from(outcome == "ok")).create_async().await;
+            let _defaults = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+            let state = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let events = Arc::new(Mutex::new(Vec::<String>::new()));
+            let read_state = Arc::clone(&state);
+            let read_count = Arc::clone(&reads);
+            let read_events = Arc::clone(&events);
+            let policy = server
                 .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
-                .with_body(r#"{"enabled_repositories":"all"}"#)
-                .expect(usize::from(private_first))
+                .with_body_from_request(move |_| {
+                    let index = read_count.fetch_add(1, Ordering::SeqCst);
+                    let excluded = read_state.load(Ordering::SeqCst);
+                    read_events.lock().expect("events").push(if index == 0 {
+                        "preflight".into()
+                    } else if excluded {
+                        "verified".into()
+                    } else {
+                        "unverified".into()
+                    });
+                    json!({"enabled_repositories": if excluded {"none"} else {"all"}})
+                        .to_string()
+                        .into_bytes()
+                })
+                .expect(if outcome == "put_failure" { 1 } else { 2 })
                 .create_async()
                 .await;
-            let config = Config::from_yaml_str(&format!("org: o\nrepos:\n- name: new\n  visibility: {}\n  settings: {{visibility: public}}\n", if private_first { "private" } else { "public" }), "config").expect("config");
-            let result = client(&server).plan_actions_policy(&config).await;
-            if private_first {
-                assert!(result
-                    .expect_err("new private repo would be admitted by all")
-                    .to_string()
-                    .contains("before changing visibility"));
+            let write_state = Arc::clone(&state);
+            let write_events = Arc::clone(&events);
+            let update = server
+                .mock("PUT", "/orgs/o/actions/permissions/self-hosted-runners")
+                .match_body(mockito::Matcher::Json(
+                    json!({"enabled_repositories":"none"}),
+                ))
+                .with_status(if outcome == "put_failure" { 403 } else { 204 })
+                .with_body_from_request(move |_| {
+                    write_events.lock().expect("events").push("update".into());
+                    if outcome == "ok" {
+                        write_state.store(true, Ordering::SeqCst);
+                    }
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let create_events = Arc::clone(&events);
+            let creation = server
+                .mock("POST", "/orgs/o/repos")
+                .match_body(mockito::Matcher::Json(
+                    json!({"name":"new","visibility":"public"}),
+                ))
+                .with_status(201)
+                .with_body_from_request(move |_| {
+                    create_events.lock().expect("events").push("create".into());
+                    Vec::new()
+                })
+                .expect(usize::from(outcome == "ok"))
+                .create_async()
+                .await;
+            let config = file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true, self_hosted_runners: {enabled_repositories: none}}\nrepos:\n- name: new\n  visibility: public\n");
+            let result = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await;
+            if outcome == "ok" {
+                result.expect("safe registration verified before public creation");
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["preflight", "update", "verified", "create"]
+                );
             } else {
-                assert!(result.expect("direct public creation").0.is_empty());
+                assert!(result.is_err());
+                assert!(!events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|event| event == "create"));
             }
-            runners.assert_async().await;
+            policy.assert_async().await;
+            update.assert_async().await;
+            creation.assert_async().await;
         }
     }
 
@@ -2515,6 +2718,17 @@ mod review_regressions {
                 .await;
             let config = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true, approval_policy: all_external_contributors}\nrepos:\n- name: r\n  visibility: public\n", "config").expect("config");
             if !existing_private {
+                let _missing = server
+                    .mock("GET", "/repos/o/r")
+                    .with_status(404)
+                    .create_async()
+                    .await;
+                let _admission = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/self-hosted-runners",
+                    json!({"enabled_repositories":"none"}),
+                )
+                .await;
                 assert!(client(&server)
                     .plan_actions_policy(&config)
                     .await

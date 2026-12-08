@@ -224,7 +224,7 @@ repos:
 
 The top-level `visibility` is used only to create a repo: `sync` never changes an existing repo's visibility from it (`diff` and `sync-from-org` still compare and record it). To change an existing repo's visibility, set `settings.visibility` or `settings.private`; `sync` refuses the two when they contradict each other.
 
-`sync` creates a repo the config lists and GitHub doesn't have, with the config's `visibility`, then applies its settings, rulesets and team access. A missing repo without `visibility` is refused rather than guessed. `sync --dry-run` prints `Would create` and skips the rest of that repo, since there is nothing to read yet; every check that needs only the config runs for it too, before anything is written.
+`sync` creates a repo the config lists and GitHub doesn't have, with the config's `visibility` (`public`, `private`, or Enterprise `internal`), then applies its settings, rulesets and team access. A missing repo without `visibility` is refused rather than guessed. `sync --dry-run` prints `Would create` and skips the rest of that repo, since there is nothing to read yet; every check that needs only the config runs for it too, before anything is written.
 
 This also brings back a repo someone deleted on GitHub while the config still lists it: until the config drops it, the next `sync` recreates it empty, and the drift check then sees nothing to report. Remove a repo from `config.yaml` in the same change that deletes it. GitHub restores a deleted repo only while no other repo has its name, so restoring one that was recreated means deleting the empty one first.
 
