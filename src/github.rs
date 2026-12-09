@@ -808,7 +808,15 @@ impl GitHubClient {
         // The tuple stores (HTTP Method, Body Map)
 
         for (k, v_desired) in desired.iter().filter(|(k, _)| k.as_str() != ARCHIVED && only(k)) {
-            if let Some(field_map) = mapping.get(k.as_str()) {
+            let normalized_private;
+            let (k, v_desired) = if k == "private" && v_desired.as_bool() == Some(true)
+                && current.get("private").and_then(|v| v.as_bool()) == Some(true)
+                && current.get("visibility").and_then(|v| v.as_str()) != Some("private")
+                && !desired.contains_key("visibility") {
+                normalized_private = serde_yaml::Value::String("private".into());
+                ("visibility", &normalized_private)
+            } else { (k.as_str(), v_desired) };
+            if let Some(field_map) = mapping.get(k) {
                 let v_current = current.get(k);
                 if v_current != Some(v_desired) {
                     // Construct the *full* URL for this *specific* setting's mapped endpoint
@@ -1293,13 +1301,20 @@ impl GitHubClient {
 
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
+            if repo.get("private").is_some_and(|v| v.as_bool().is_none())
+                || repo.get("visibility").is_some_and(|v| v.as_str().is_none())
+                || repo.get("id").is_some_and(|v| !v.as_u64().is_some_and(|id| id > 0))
+                || repo.get("full_name").is_some_and(|v| !v.as_str().is_some_and(|full| full.eq_ignore_ascii_case(&format!("{}/{name}", self.org)))) {
+                return Err(AppError::GitHubApi(format!("Repo {name}: malformed inventory visibility or identity")));
+            }
             actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
-            let mut detail_visibility = None;
+            let mut detail_evidence = (None, None);
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
-                    actions::consistent_visibility(&name, full_settings.get("private").and_then(|v| v.as_bool()), full_settings.get("visibility").and_then(|v| v.as_str()))?;
-                    detail_visibility = full_settings.get("visibility").and_then(|v| v.as_str()).map(str::to_string);
+                    self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+                    let evidence = actions::detail_visibility(&name, &full_settings)?;
+                    detail_evidence = (evidence.0, evidence.1.map(str::to_string));
                     let mut manageable_settings = RepoSettings::new();
                     // Only include settings we typically manage
                     let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
@@ -1322,9 +1337,9 @@ impl GitHubClient {
                 }
             };
 
-            let visibility = repo.get("visibility").and_then(|v| v.as_str()).map(str::to_string)
-                .or(detail_visibility)
-                .or_else(|| (repo["private"].as_bool() == Some(false)).then(|| "public".to_string()));
+            let visibility = actions::reconcile_visibility(&name,
+                (repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str())),
+                (detail_evidence.0, detail_evidence.1.as_deref()))?;
             if !matches!(visibility.as_deref(), Some("public" | "private" | "internal")) {
                 return Err(AppError::GitHubApi(format!("Repo {name}: cannot verify live repository visibility for export/diff")));
             }
