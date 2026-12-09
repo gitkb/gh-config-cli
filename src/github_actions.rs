@@ -5536,6 +5536,7 @@ mod review_regressions {
             ("duplicate", "duplicate repository"),
             ("foreign_link", "outside"),
             ("invalid_link", "Invalid Link"),
+            ("invalid_relation", "Invalid Link"),
             ("conflicting_links", "Conflicting Link"),
             ("identity_mismatch", "does not cover"),
         ] {
@@ -5591,6 +5592,11 @@ mod review_regressions {
                 public = public
                     .with_header("link", "</previous>; rel=prev")
                     .with_header("link", "</next>; rel=\"next");
+            }
+            if case == "invalid_relation" {
+                public = public
+                    .with_header("link", "</previous>; rel=prev")
+                    .with_header("link", "</next>; rel=\"next,next\"");
             }
             if case == "conflicting_links" {
                 public = public

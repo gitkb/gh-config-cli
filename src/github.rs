@@ -1928,7 +1928,11 @@ fn next_page(headers: &reqwest::header::HeaderMap) -> AppResult<Option<String>> 
                         return Err(invalid());
                     }
                     let value = value.ok_or_else(invalid)?;
-                    if value.trim().is_empty() {
+                    if value.trim().is_empty() || value.split_ascii_whitespace().any(|relation| {
+                        let registered = relation.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                            && relation.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+                        !registered && reqwest::Url::parse(relation).is_err()
+                    }) {
                         return Err(invalid());
                     }
                     relation = Some(value);
@@ -1969,6 +1973,8 @@ mod tests {
         use reqwest::header::{HeaderMap, HeaderValue, LINK};
         let mut headers = HeaderMap::new();
         assert_eq!(next_page(&headers).expect("no Link"), None);
+        headers.append(LINK, HeaderValue::from_static(r#"</extension>; rel="https://example.test/relation,a""#));
+        assert_eq!(next_page(&headers).expect("extension URI relation"), None);
         headers.append(LINK, HeaderValue::from_static(r#"</previous>; rel="prev"; title="a,b;c", </last>; rel=last"#));
         headers.append(LINK, HeaderValue::from_static(r#"</next?items=a,b>; ReL="prev NEXT"; title="escaped \"comma,semicolon;""#));
         assert_eq!(next_page(&headers).expect("all fields and quoted delimiters"), Some("/next?items=a,b".into()));
@@ -1983,6 +1989,8 @@ mod tests {
         use reqwest::header::{HeaderMap, HeaderValue, LINK};
         for value in [
             "</next>; rel=\"next", "</next>; rel=", "</next>; rel=\"\"",
+            "</next>; rel=\"next,next\"", "</next>; rel=\"next;prev\"",
+            "</next>; rel=\"   \"", "</next>; rel=\"next_next\"",
             "next; rel=next", "</next> rel=next", "</next>; rel=next; rel=prev",
             "</next>; rel=next;", "</next>; rel=next; anchor=\"/other\"",
             "<broken", "></next>; rel=next", "</next>; rel=next; title=bad value",
