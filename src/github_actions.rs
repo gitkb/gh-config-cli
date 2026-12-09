@@ -9,14 +9,43 @@ use crate::config::{
     ForkApprovalPolicy, RunnerAdmission, RunnerGroup, SelfHostedRunners, WorkflowSettings,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum RepoPolicyStage {
+    Ready,
+    SettingsApplied,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AdmissionSnapshot {
+    policy: SelfHostedRunners,
+    selected_ids: Vec<u64>,
+}
+
+pub(super) fn consistent_visibility(
+    name: &str,
+    private: Option<bool>,
+    visibility: Option<&str>,
+) -> AppResult<()> {
+    if visibility.is_some_and(|v| {
+        !matches!(v, "public" | "private" | "internal")
+            || private.is_some_and(|p| p != (v != "public"))
+    }) {
+        return Err(AppError::GitHubApi(format!(
+            "Repo {name}: unverifiable or inconsistent live visibility"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(super) struct PolicyChange {
     method: Method,
     url: String,
     body: serde_json::Value,
     description: String,
-    /// Archived repositories get this policy only after successful unarchive.
+    /// Bound to a repository operation instead of the global immediate stage.
     after_repo_ready: Option<String>,
+    stage: RepoPolicyStage,
     /// Recheck explicit repository restrictions after an organization relaxation.
     verify_workflow: Option<String>,
 }
@@ -207,9 +236,14 @@ impl GitHubClient {
     }
 
     async fn runner_policy(&self) -> AppResult<SelfHostedRunners> {
+        Ok(self.runner_admission().await?.policy)
+    }
+
+    async fn runner_admission(&self) -> AppResult<AdmissionSnapshot> {
         let path = format!("/orgs/{}/actions/permissions/self-hosted-runners", self.org);
         let state = self.actions_value(&path).await?;
         let mode: RunnerAdmission = serde_json::from_value(state["enabled_repositories"].clone())?;
+        let mut selected_ids = Vec::new();
         let selected_repositories = if mode == RunnerAdmission::Selected {
             let repos: Vec<serde_json::Value> = self
                 .actions_list(&format!("{path}/repositories?per_page=100"), "repositories")
@@ -217,6 +251,9 @@ impl GitHubClient {
             repos
                 .into_iter()
                 .map(|r| {
+                    selected_ids.push(r["id"].as_u64().ok_or_else(|| {
+                        AppError::GitHubApi("Selected runner repository has no ID".into())
+                    })?);
                     r["name"].as_str().map(String::from).ok_or_else(|| {
                         AppError::GitHubApi("Selected runner repository has no name".into())
                     })
@@ -225,10 +262,14 @@ impl GitHubClient {
         } else {
             Vec::new()
         };
-        Ok(normalized_policy(SelfHostedRunners {
-            enabled_repositories: mode,
-            selected_repositories,
-        }))
+        selected_ids.sort_unstable();
+        Ok(AdmissionSnapshot {
+            policy: normalized_policy(SelfHostedRunners {
+                enabled_repositories: mode,
+                selected_repositories,
+            }),
+            selected_ids,
+        })
     }
 
     async fn fork_approval(&self) -> AppResult<ForkApprovalPolicy> {
@@ -269,7 +310,7 @@ impl GitHubClient {
     pub(super) async fn verify_creation_admission(
         &self,
         repo: &Repo,
-        desired: Option<&SelfHostedRunners>,
+        desired: Option<&AdmissionSnapshot>,
     ) -> AppResult<()> {
         let visibility = repo.visibility.as_deref().ok_or_else(|| {
             AppError::Config(format!(
@@ -290,13 +331,19 @@ impl GitHubClient {
         if !guarded {
             return Ok(());
         }
-        let held = self.runner_policy().await?;
-        let excluded = held.enabled_repositories != RunnerAdmission::All
+        let held = self.runner_admission().await?;
+        let excluded = held.policy.enabled_repositories != RunnerAdmission::All
             && !held
+                .policy
                 .selected_repositories
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(&repo.name));
-        if !excluded || desired.is_some_and(|policy| normalized_policy(policy.clone()) != held) {
+        if !excluded
+            || desired.is_some_and(|wanted| {
+                wanted.policy.enabled_repositories != held.policy.enabled_repositories
+                    || wanted.selected_ids != held.selected_ids
+            })
+        {
             return Err(AppError::GitHubApi(format!("Repo {}: live runner-admission readback did not confirm safe creation; repository was not created", repo.name)));
         }
         Ok(())
@@ -389,7 +436,11 @@ impl GitHubClient {
         // Repository overrides can weaken an otherwise matching organization
         // policy. Every active public repository belongs to this declaration's
         // scope, including repositories absent from explicit config rows.
-        for repo in inventory.iter().filter(|r| !r.private) {
+        for repo in inventory {
+            consistent_visibility(&repo.name, Some(repo.private), repo.visibility.as_deref())?;
+            if repo.private {
+                continue;
+            }
             if repo.visibility.as_deref().is_some_and(|v| v != "public") {
                 return Err(AppError::GitHubApi(format!(
                     "Repo {}: inconsistent public visibility metadata",
@@ -423,6 +474,7 @@ impl GitHubClient {
             let held: ForkApprovalPolicy = serde_json::from_value(live["approval_policy"].clone())?;
             if held != desired {
                 plan.push(PolicyChange {
+                    stage: RepoPolicyStage::Ready,
                     method: Method::PUT,
                     url: format!("{}{}", self.api_url, path),
                     body: json!({"approval_policy":desired}),
@@ -497,7 +549,7 @@ impl GitHubClient {
     pub(super) async fn plan_actions_policy(
         &self,
         config: &Config,
-    ) -> AppResult<(Vec<PolicyChange>, Vec<String>)> {
+    ) -> AppResult<(Vec<PolicyChange>, Vec<String>, Option<AdmissionSnapshot>)> {
         check_archived(config)?;
         if !config.org.eq_ignore_ascii_case(&self.org) {
             return Err(AppError::Config(format!(
@@ -575,10 +627,10 @@ impl GitHubClient {
                 Ok(state) if writes_public || writes_internal => {
                     let visibility = state.get("visibility").and_then(|v| v.as_str());
                     let private = state.get("private").and_then(|v| v.as_bool());
+                    consistent_visibility(&repo.name, private, visibility)?;
                     if state.contains_key("private") && private.is_none()
                         || state.contains_key("visibility")
                             && !matches!(visibility, Some("public" | "private" | "internal"))
-                        || visibility.is_some_and(|v| private.is_some_and(|p| p != (v != "public")))
                         || visibility.is_none() && private.is_none()
                     {
                         return Err(AppError::GitHubApi(format!("Repo {}: unverifiable or inconsistent live visibility before changing visibility", repo.name)));
@@ -668,6 +720,7 @@ impl GitHubClient {
                 );
                 if held.enabled_repositories != desired.enabled_repositories {
                     plan.push(PolicyChange {
+                        stage: RepoPolicyStage::Ready,
                         after_repo_ready: None,
                         verify_workflow: None,
                         method: Method::PUT,
@@ -686,6 +739,7 @@ impl GitHubClient {
                 {
                     selected_ids.sort();
                     plan.push(PolicyChange {
+                        stage: RepoPolicyStage::Ready,
                         after_repo_ready: None,
                         verify_workflow: None,
                         method: Method::PUT,
@@ -719,6 +773,7 @@ impl GitHubClient {
             let held = self.fork_approval().await?;
             if held != desired {
                 plan.push(PolicyChange {
+                    stage: RepoPolicyStage::Ready,
                     after_repo_ready: None,
                     verify_workflow: None,
                     method: Method::PUT,
@@ -766,6 +821,7 @@ impl GitHubClient {
                     )));
                 }
                 plan.push(PolicyChange {
+                    stage: RepoPolicyStage::Ready,
                     after_repo_ready: None,
                     verify_workflow: None,
                     method: Method::PATCH,
@@ -814,7 +870,7 @@ impl GitHubClient {
                 .iter()
                 .find(|(_, index)| config.repos[**index].name.eq_ignore_ascii_case(&repo.name))
                 .and_then(|(id, _)| inventory.iter().find(|r| r.id == *id));
-            let (changed, after_repo_ready, verify_workflow) = match live {
+            let (changed, after_repo_ready, verify_workflow, after_settings) = match live {
                 Some(live) => {
                     let held = self.workflow_settings(&repo.name).await?;
                     let parent_relaxes =
@@ -831,6 +887,37 @@ impl GitHubClient {
                                         && desired.can_approve_pull_request_reviews == Some(false))
                             },
                         );
+                    let increases_permissions = desired.default_workflow_permissions
+                        == Some(crate::config::WorkflowPermissions::Write)
+                        && held.default_workflow_permissions
+                            != Some(crate::config::WorkflowPermissions::Write)
+                        || desired.can_approve_pull_request_reviews == Some(true)
+                            && held.can_approve_pull_request_reviews != Some(true);
+                    let after_settings =
+                        increases_permissions && written_public(repo)? == Some(false);
+                    let parent_increases_before_narrowing =
+                        config.actions.as_ref().zip(org_held.as_ref()).is_some_and(
+                            |(wanted, parent)| {
+                                parent.default_workflow_permissions
+                                    == crate::config::WorkflowPermissions::Read
+                                    && wanted.default_workflow_permissions
+                                        == crate::config::WorkflowPermissions::Write
+                                    && desired.default_workflow_permissions
+                                        == Some(crate::config::WorkflowPermissions::Write)
+                                    && held.default_workflow_permissions
+                                        == Some(crate::config::WorkflowPermissions::Read)
+                                    || !parent.can_approve_pull_request_reviews
+                                        && wanted.can_approve_pull_request_reviews
+                                        && desired.can_approve_pull_request_reviews == Some(true)
+                                        && held.can_approve_pull_request_reviews == Some(false)
+                            },
+                        );
+                    if after_settings
+                        && live.visibility.as_deref() != Some("private")
+                        && parent_increases_before_narrowing
+                    {
+                        return Err(AppError::Config(format!("Repo {}: narrow visibility in a separate sync before relaxing organization workflow defaults; inherited permission increases cannot precede that restriction", repo.name)));
+                    }
                     let changed = parent_relaxes
                         || desired
                             .default_workflow_permissions
@@ -886,6 +973,7 @@ impl GitHubClient {
                             }
                         }
                         org_relaxation_guards.push(PolicyChange {
+                            stage: RepoPolicyStage::Ready,
                             method: Method::PUT,
                             url: format!("{}/repos/{}/{}/actions/permissions/workflow", self.api_url, self.org, repo.name),
                             body: serde_json::to_value(guard)?,
@@ -896,8 +984,9 @@ impl GitHubClient {
                     }
                     (
                         changed,
-                        is_archived.then(|| repo.name.clone()),
+                        (is_archived || after_settings).then(|| repo.name.clone()),
                         parent_relaxes,
+                        after_settings,
                     )
                 }
                 None => {
@@ -909,6 +998,11 @@ impl GitHubClient {
             };
             if changed {
                 plan.push(PolicyChange {
+                    stage: if after_settings {
+                        RepoPolicyStage::SettingsApplied
+                    } else {
+                        RepoPolicyStage::Ready
+                    },
                     method: Method::PUT,
                     url: format!(
                         "{}/repos/{}/{}/actions/permissions/workflow",
@@ -931,6 +1025,7 @@ impl GitHubClient {
                 || held.can_approve_pull_request_reviews != desired.can_approve_pull_request_reviews
             {
                 plan.insert(0, PolicyChange {
+                    stage: RepoPolicyStage::Ready,
                     after_repo_ready: None,
                     verify_workflow: None,
                     method: Method::PUT,
@@ -941,7 +1036,12 @@ impl GitHubClient {
             }
         }
         org_relaxation_guards.extend(plan);
-        Ok((org_relaxation_guards, unmanaged))
+        selected_ids.sort_unstable();
+        let admission = desired_admission.map(|policy| AdmissionSnapshot {
+            policy: normalized_policy(policy.clone()),
+            selected_ids,
+        });
+        Ok((org_relaxation_guards, unmanaged, admission))
     }
 
     async fn apply_action_change(&self, change: &PolicyChange, dry_run: bool) -> AppResult<()> {
@@ -976,7 +1076,7 @@ impl GitHubClient {
 
     pub(super) async fn apply_actions_policy(
         &self,
-        (plan, unmanaged): (Vec<PolicyChange>, Vec<String>),
+        (plan, unmanaged, _): (Vec<PolicyChange>, Vec<String>, Option<AdmissionSnapshot>),
         dry_run: bool,
     ) -> AppResult<Vec<PolicyChange>> {
         for warning in unmanaged {
@@ -997,12 +1097,14 @@ impl GitHubClient {
         &self,
         pending: &[PolicyChange],
         repo: &str,
+        stage: RepoPolicyStage,
         dry_run: bool,
     ) -> AppResult<()> {
         for change in pending.iter().filter(|c| {
-            c.after_repo_ready
-                .as_ref()
-                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+            c.stage == stage
+                && c.after_repo_ready
+                    .as_ref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repo))
         }) {
             self.apply_action_change(change, dry_run).await?;
         }
@@ -1018,7 +1120,11 @@ impl GitHubClient {
 
     /// Check a previously parsed declaration without rereading a mutable file.
     pub async fn diff_security_config(&self, config: &Config) -> AppResult<bool> {
-        let (plan, unmanaged) = self.plan_actions_policy(config).await?;
+        let config = Config::from_yaml_str(
+            &serde_yaml::to_string(config)?,
+            "parsed security configuration",
+        )?;
+        let (plan, unmanaged, _) = self.plan_actions_policy(&config).await?;
         let drift = !plan.is_empty() || !unmanaged.is_empty();
         for warning in unmanaged {
             println!("{warning}");
@@ -1485,7 +1591,7 @@ mod tests {
     async fn omitted_security_blocks_make_no_security_requests() {
         let server = Server::new_async().await;
         let config = Config::from_yaml_str("org: o\n", "test").expect("config");
-        let (plan, unmanaged) = client(&server)
+        let (plan, unmanaged, _admission) = client(&server)
             .plan_actions_policy(&config)
             .await
             .expect("plan");
@@ -1520,7 +1626,7 @@ mod tests {
         ]})).await;
         let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true})).await;
         let config = Config::from_yaml_str(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"), "test").expect("config");
-        let (plan, unmanaged) = client(&server)
+        let (plan, unmanaged, _admission) = client(&server)
             .plan_actions_policy(&config)
             .await
             .expect("plan");
@@ -1539,7 +1645,7 @@ mod tests {
         assert!(unmanaged[0].contains("vendor-new") && unmanaged[0].contains("true"));
         // No write mock exists: planning and dry-run must stay entirely read-only.
         client(&server)
-            .apply_actions_policy((plan, unmanaged), true)
+            .apply_actions_policy((plan, unmanaged, _admission), true)
             .await
             .expect("dry run");
     }
@@ -1732,7 +1838,7 @@ mod tests {
         .await;
         let config = file(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"));
         let path = config.path().to_str().expect("path");
-        let (plan, unmanaged) = client(&server)
+        let (plan, unmanaged, _admission) = client(&server)
             .plan_actions_policy(&Config::from_file_with_defaults(path, None).expect("config"))
             .await
             .expect("matching plan");
@@ -1843,7 +1949,8 @@ mod partial_repo_tests {
             "test",
         )
         .expect("partial settings");
-        let (plan, unmanaged) = client.plan_actions_policy(&config).await.expect("plan");
+        let (plan, unmanaged, _admission) =
+            client.plan_actions_policy(&config).await.expect("plan");
         assert!(unmanaged.is_empty());
         assert_eq!(plan.len(), 1);
         assert_eq!(
@@ -1954,7 +2061,7 @@ mod inventory_tests {
         let mut client = GitHubClient::new("test-token", "o");
         client.api_url = server.url();
         let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [second, first]}\n", "test").expect("config");
-        let (plan, _) = client
+        let (plan, _, _) = client
             .plan_actions_policy(&config)
             .await
             .expect("complete inventory");
@@ -2059,7 +2166,7 @@ mod review_regressions {
                 config.repos[0].settings.is_empty(),
                 "generic writes must not repeat policy"
             );
-            let (plan, _) = client(&server)
+            let (plan, _, _) = client(&server)
                 .plan_actions_policy(&config)
                 .await
                 .expect("same planner");
@@ -2102,7 +2209,7 @@ mod review_regressions {
                     .to_string()
                     .contains("live organization policy"));
             } else {
-                let (plan, _) = result.expect("tightening does not read org policy");
+                let (plan, _, _) = result.expect("tightening does not read org policy");
                 assert!(
                     plan.iter().all(|change| !change.url.contains("/orgs/")),
                     "omitted organization policy is never written"
@@ -3403,7 +3510,7 @@ mod review_regressions {
                 .expect("immediate policy");
             if is_archived {
                 client
-                    .apply_repo_actions(&pending, "r", false)
+                    .apply_repo_actions(&pending, "r", RepoPolicyStage::Ready, false)
                     .await
                     .expect("policy after unarchive");
             }
@@ -4271,6 +4378,238 @@ mod review_regressions {
             text
         );
         assert!(client(&server).diff(path).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn workflow_permission_increases_wait_for_successful_visibility_narrowing() {
+        for visibility_setting in ["visibility: private", "private: true"] {
+            for wanted in [
+                "default_workflow_permissions: write",
+                "can_approve_pull_request_reviews: true",
+            ] {
+                for status in [204, 403] {
+                    let mut server = mockito::Server::new_async().await;
+                    let _inventory = get(&mut server, "/orgs/o/repos?type=all&per_page=100", json!([{"id":7,"name":"r","private":false,"visibility":"public","archived":false}])).await;
+                    let _detail = get(&mut server, "/repos/o/r", json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false})).await;
+                    let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                    let _held = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                    let writes = Arc::new(Mutex::new(Vec::new()));
+                    let events = Arc::clone(&writes);
+                    let patch = server
+                        .mock("PATCH", "/repos/o/r")
+                        .with_status(status)
+                        .with_body_from_request(move |_| {
+                            events.lock().expect("writes").push("narrow".to_string());
+                            Vec::new()
+                        })
+                        .expect(1)
+                        .create_async()
+                        .await;
+                    let events = Arc::clone(&writes);
+                    let token = server
+                        .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                        .with_status(204)
+                        .with_body_from_request(move |_| {
+                            events.lock().expect("writes").push("workflow".to_string());
+                            Vec::new()
+                        })
+                        .expect(usize::from(status == 204))
+                        .create_async()
+                        .await;
+                    let config = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{{visibility_setting}}}\n  actions: {{{wanted}}}\n"));
+                    let result = client(&server)
+                        .sync(config.path().to_str().expect("path"), false)
+                        .await;
+                    if status == 204 {
+                        result.expect("narrow before increasing permissions");
+                        assert_eq!(*writes.lock().expect("writes"), ["narrow", "workflow"]);
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(*writes.lock().expect("writes"), ["narrow"]);
+                    }
+                    patch.assert_async().await;
+                    token.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inherited_permission_expansion_requires_prior_visibility_narrowing() {
+        for visibility in ["public", "internal", "private"] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = get(&mut server, "/orgs/o/repos?type=all&per_page=100", json!([{"id":7,"name":"r","private":visibility != "public","visibility":visibility,"archived":false}])).await;
+            let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _held = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let config = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: r\n  settings: {visibility: private}\n  actions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\n", "config").expect("config");
+            let result = client(&server).plan_actions_policy(&config).await;
+            if visibility == "private" {
+                result.expect("already private remains supported");
+            } else {
+                assert!(result
+                    .expect_err("parent inheritance cannot bypass the restriction stage")
+                    .to_string()
+                    .contains("narrow visibility in a separate sync"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contradictory_visibility_cannot_replace_config_or_skip_effective_approval() {
+        for (private, visibility) in [(true, "public"), (false, "private"), (false, "internal")] {
+            let mut server = mockito::Server::new_async().await;
+            let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            fixture[3].remove_async().await;
+            let row = json!({"id":7,"name":"r","private":private,"visibility":visibility,"archived":false});
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?per_page=100")
+                .with_body(json!([row.clone()]).to_string())
+                .create_async()
+                .await;
+            let _security_inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_body(json!([row]).to_string())
+                .create_async()
+                .await;
+            let _org = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let text = "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: r\n  visibility: private\n";
+            let saved = file(text);
+            let path = saved.path().to_str().expect("path");
+            assert!(client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect_err("conflicting inventory")
+                .to_string()
+                .contains("inconsistent live visibility"));
+            assert_eq!(
+                std::fs::read_to_string(path).expect("original config"),
+                text
+            );
+            assert!(client(&server)
+                .diff_security(path)
+                .await
+                .expect_err("cannot silently exclude contradictory public scope")
+                .to_string()
+                .contains("inconsistent live visibility"));
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_admission_readback_tracks_ids_through_this_syncs_repository_rename() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for outcome in ["same_id", "changed_id", "new_name_selected"] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = get(&mut server, "/orgs/o/repos?type=all&per_page=100", json!([{"id":7,"name":"old","private":true,"visibility":"private","archived":false}])).await;
+            let _old = get(&mut server, "/repos/o/old", json!({"id":7,"name":"old","full_name":"o/old","private":true,"visibility":"private","archived":false})).await;
+            let _missing = server
+                .mock("GET", "/repos/o/fresh")
+                .with_status(404)
+                .expect(3)
+                .create_async()
+                .await;
+            let _created = server.mock("GET", "/repos/o/fresh").with_body(r#"{"id":9,"name":"fresh","full_name":"o/fresh","private":false,"visibility":"public","archived":false}"#).expect(usize::from(outcome == "same_id")).create_async().await;
+            let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"selected"}),
+            )
+            .await;
+            let renamed = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let renamed_read = Arc::clone(&renamed);
+            let read_events = Arc::clone(&events);
+            let _selected = server.mock("GET", "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100").with_body_from_request(move |_| {
+                let renamed = renamed_read.load(Ordering::SeqCst);
+                if renamed { read_events.lock().expect("events").push("readback".to_string()); }
+                json!({"total_count":1,"repositories":[{"id":if renamed && outcome == "changed_id" {8} else {7},"name":if renamed {if outcome == "new_name_selected" {"fresh"} else {"renamed"}} else {"old"}}]}).to_string().into_bytes()
+            }).expect(2).create_async().await;
+            let renamed_write = Arc::clone(&renamed);
+            let write_events = Arc::clone(&events);
+            let _rename = server
+                .mock("PATCH", "/repos/o/old")
+                .with_status(204)
+                .with_body_from_request(move |_| {
+                    renamed_write.store(true, Ordering::SeqCst);
+                    write_events
+                        .lock()
+                        .expect("events")
+                        .push("rename".to_string());
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let create_events = Arc::clone(&events);
+            let post = server
+                .mock("POST", "/orgs/o/repos")
+                .with_status(201)
+                .with_body_from_request(move |_| {
+                    create_events
+                        .lock()
+                        .expect("events")
+                        .push("create".to_string());
+                    Vec::new()
+                })
+                .expect(usize::from(outcome == "same_id"))
+                .create_async()
+                .await;
+            let config = file("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [old]}\nrepos:\n- name: old\n  settings: {name: renamed}\n- name: fresh\n  visibility: public\n");
+            let result = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await;
+            if outcome == "same_id" {
+                result.expect("this sync renamed the same admitted identity");
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    ["rename", "readback", "create"]
+                );
+            } else {
+                assert!(result
+                    .expect_err("identity drift or unsafe new name")
+                    .to_string()
+                    .contains("live runner-admission readback"));
+                assert_eq!(*events.lock().expect("events"), ["rename", "readback"]);
+            }
+            post.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn public_security_snapshot_normalizes_raw_serde_legacy_policy_before_comparing() {
+        let mut server = mockito::Server::new_async().await;
+        let _inventory = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([{"id":7,"name":"r","private":true,"visibility":"private","archived":false}]),
+        )
+        .await;
+        let read = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":false})).await;
+        let raw: Config = serde_yaml::from_str(
+            "org: o\nrepos:\n- name: r\n  settings: {default_workflow_permissions: read}\n",
+        )
+        .expect("unchecked Serde input");
+        assert!(raw.repos[0].actions.is_none());
+        assert!(client(&server)
+            .diff_security_config(&raw)
+            .await
+            .expect("legacy policy is drift, not a match"));
+        read.assert_async().await;
+        let invalid: Config = serde_yaml::from_str(
+            "org: o\nrepos:\n- name: r\n  settings: {default_workflow_permissions: invalid}\n",
+        )
+        .expect("unchecked invalid field");
+        assert!(client(&server)
+            .diff_security_config(&invalid)
+            .await
+            .expect_err("checked snapshot rejects invalid legacy policy")
+            .to_string()
+            .contains("invalid legacy workflow-token policy"));
     }
 
     #[tokio::test]

@@ -1293,10 +1293,12 @@ impl GitHubClient {
 
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
+            actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
             let mut detail_visibility = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
+                    actions::consistent_visibility(&name, full_settings.get("private").and_then(|v| v.as_bool()), full_settings.get("visibility").and_then(|v| v.as_str()))?;
                     detail_visibility = full_settings.get("visibility").and_then(|v| v.as_str()).map(str::to_string);
                     let mut manageable_settings = RepoSettings::new();
                     // Only include settings we typically manage
@@ -1498,6 +1500,7 @@ impl GitHubClient {
             bypass_actors(&self.org, repo, &teams)?;
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
+        let creation_admission = actions_plan.2.clone();
         let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
         for team in &config.teams {
             info!("Processing team: {}", team.name);
@@ -1530,12 +1533,13 @@ impl GitHubClient {
                         return Err(actions::missing_security_scope(repo));
                     }
                     if !dry_run {
-                        self.verify_creation_admission(repo, config.actions.as_ref().and_then(|actions| actions.self_hosted_runners.as_ref())).await?;
+                        self.verify_creation_admission(repo, creation_admission.as_ref()).await?;
                     }
                     self.create_repo(repo, dry_run).await?;
                     if dry_run {
                         // Nothing to read until it exists; preview deferred security policy too.
-                        self.apply_repo_actions(&pending_actions, &repo.name, true).await?;
+                        self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, true).await?;
+                        self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, true).await?;
                         continue;
                     }
                     self.get_repo_settings(&repo.name).await?
@@ -1560,10 +1564,11 @@ impl GitHubClient {
                 (false, Some(true)) => to_archive.push(repo.name.as_str()),
                 (false, _) => {}
             }
-            self.apply_repo_actions(&pending_actions, &repo.name, dry_run).await?;
+            self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, dry_run).await?;
             // Auto-merge goes on only after the ruleset that gates it, so a failed ruleset write never leaves PRs
             // merging with no checks. A public repo's `access_level: none` has nothing to write.
             self.update_repo_settings(repo, &current, |k| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL), dry_run).await?;
+            self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, dry_run).await?;
             if let Some(webhook) = repo.webhook.as_ref() {
                 self.manage_webhooks(&repo.name, webhook, dry_run).await?;
             }
