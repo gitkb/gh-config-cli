@@ -1312,6 +1312,19 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             config.repos.push(declared.clone());
         }
     }
+    // Retained repository intent can reference teams absent from the live import.
+    // Keep those declared dependencies without replacing any live team data.
+    for team in &file.teams {
+        if !config.teams.iter().any(|live| live.name == team.name)
+            && config.repos.iter().any(|repo| {
+                repo.required_checks_bypass
+                    .iter()
+                    .any(|bypass| bypass.team == team.name)
+            })
+        {
+            config.teams.push(team.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2437,6 +2450,89 @@ mod review_regressions {
             .to_string()
             .contains("Repeated GitHub inventory page URL"));
         page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn actual_export_retains_missing_repositories_and_their_team_dependencies() {
+        for fork_only in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let mut mocks = Vec::new();
+            for (path, body) in [
+                (
+                    "/orgs/o/actions/permissions/workflow",
+                    json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),
+                ),
+                (
+                    "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                    json!({"approval_policy":"all_external_contributors"}),
+                ),
+                ("/orgs/o/teams?per_page=100", json!([{"id":9,"slug":"ops"}])),
+                ("/orgs/o/teams/ops/members?per_page=100", json!([])),
+                ("/orgs/o/teams/ops/repos?per_page=100", json!([])),
+                ("/orgs/o/repos?per_page=100", json!([])),
+                ("/orgs/o/members?per_page=100", json!([])),
+            ] {
+                mocks.push(get(&mut server, path, body).await);
+            }
+            let _missing = server
+                .mock("GET", "/repos/o/missing")
+                .with_status(404)
+                .create_async()
+                .await;
+            let _other = server
+                .mock("GET", "/repos/o/other")
+                .with_status(404)
+                .create_async()
+                .await;
+            let org_policy = if fork_only {
+                "actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\n"
+            } else {
+                ""
+            };
+            let repo_policy = if fork_only {
+                ""
+            } else {
+                "  actions: {default_workflow_permissions: read}\n"
+            };
+            let saved = file(&format!("org: o\n{org_policy}teams:\n- {{name: ops, members: [do-not-restore]}}\n- {{name: release, members: [alice]}}\n- {{name: unused, members: [eve]}}\nrepos:\n- name: missing\n{repo_policy}  settings: {{archived: false}}\n  required_checks: [CI]\n  required_checks_bypass:\n  - {{team: release, mode: pull_request}}\n  - {{team: ops, mode: always}}\n- name: other\n{repo_policy}  settings: {{archived: false}}\n  required_checks: [CI]\n  required_checks_bypass:\n  - {{team: release, mode: always}}\n"));
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("retained repository dependencies remain loadable");
+            let exported =
+                Config::from_file_with_defaults(path, None).expect("reload actual export");
+            assert_eq!(exported.repos.len(), 2);
+            assert_eq!(
+                exported.teams.len(),
+                2,
+                "only referenced missing teams are retained, once"
+            );
+            assert!(
+                exported
+                    .teams
+                    .iter()
+                    .find(|team| team.name == "ops")
+                    .expect("live team")
+                    .members
+                    .is_empty(),
+                "live membership is not overwritten"
+            );
+            assert_eq!(
+                exported
+                    .teams
+                    .iter()
+                    .find(|team| team.name == "release")
+                    .expect("declared dependency")
+                    .members,
+                ["alice"]
+            );
+            assert!(exported.repos.iter().all(|repo| repo
+                .settings
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                == Some(false)));
+        }
     }
 
     #[tokio::test]
