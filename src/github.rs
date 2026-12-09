@@ -1294,8 +1294,10 @@ impl GitHubClient {
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
             // Fetch *limited* settings relevant for generating a *manageable* config
+            let mut detail_visibility = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
+                    detail_visibility = full_settings.get("visibility").and_then(|v| v.as_str()).map(str::to_string);
                     let mut manageable_settings = RepoSettings::new();
                     // Only include settings we typically manage
                     let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
@@ -1318,7 +1320,12 @@ impl GitHubClient {
                 }
             };
 
-            let visibility = if repo["private"].as_bool().unwrap_or(false) { Some("private".to_string()) } else { Some("public".to_string()) };
+            let visibility = repo.get("visibility").and_then(|v| v.as_str()).map(str::to_string)
+                .or(detail_visibility)
+                .or_else(|| (repo["private"].as_bool() == Some(false)).then(|| "public".to_string()));
+            if !matches!(visibility.as_deref(), Some("public" | "private" | "internal")) {
+                return Err(AppError::GitHubApi(format!("Repo {name}: cannot verify live repository visibility for export/diff")));
+            }
             let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
