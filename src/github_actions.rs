@@ -5435,6 +5435,25 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn actions_envelopes_reject_missing_relation_even_when_count_matches() {
+        for key in ["repositories", "runner_groups", "workflows"] {
+            let mut server = mockito::Server::new_async().await;
+            let _page = server
+                .mock("GET", "/list")
+                .with_header("link", "</previous>; rel=prev")
+                .with_header("link", "</next>; title=\"next page\"")
+                .with_body(json!({"total_count":1,key:[{"id":1}]}).to_string())
+                .create_async()
+                .await;
+            let error = client(&server)
+                .actions_list::<serde_json::Value>("/list", key)
+                .await
+                .expect_err("count alone cannot verify continuation metadata");
+            assert!(error.to_string().contains("Invalid Link"));
+        }
+    }
+
+    #[tokio::test]
     async fn independent_public_inventory_covers_unselected_repositories_on_every_page() {
         let mut server = mockito::Server::new_async().await;
         let authenticated = server
@@ -5537,6 +5556,7 @@ mod review_regressions {
             ("foreign_link", "outside"),
             ("invalid_link", "Invalid Link"),
             ("invalid_relation", "Invalid Link"),
+            ("missing_relation", "Invalid Link"),
             ("conflicting_links", "Conflicting Link"),
             ("identity_mismatch", "does not cover"),
         ] {
@@ -5558,7 +5578,7 @@ mod review_regressions {
                 "duplicate" => {
                     json!([{"id":2,"name":"p","private":false,"archived":false},{"id":2,"name":"p2","private":false,"archived":false}])
                 }
-                "identity_mismatch" | "cycle" | "foreign_link" => {
+                "identity_mismatch" | "cycle" | "foreign_link" | "missing_relation" => {
                     json!([{"id":2,"name":"p","private":false,"archived":false}])
                 }
                 _ => json!([]),
@@ -5598,12 +5618,43 @@ mod review_regressions {
                     .with_header("link", "</previous>; rel=prev")
                     .with_header("link", "</next>; rel=\"next,next\"");
             }
+            if case == "missing_relation" {
+                public = public
+                    .with_header("link", "</previous>; rel=prev")
+                    .with_header("link", "</next>; title=\"next page\"");
+            }
             if case == "conflicting_links" {
                 public = public
                     .with_header("link", "</next>; rel=next")
                     .with_header("link", "</other>; rel=next");
             }
             let _public = public.create_async().await;
+            let _defaults = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _approval = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let _first_approval = get(
+                &mut server,
+                "/repos/o/p/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let _hidden_page = server
+                .mock("GET", "/next")
+                .match_header("authorization", mockito::Matcher::Missing)
+                .with_body(r#"[{"id":3,"name":"hidden","private":false,"archived":false}]"#)
+                .expect(0)
+                .create_async()
+                .await;
+            let _hidden_approval = get(
+                &mut server,
+                "/repos/o/hidden/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"first_time_contributors"}),
+            )
+            .await;
             let put = server
                 .mock("PUT", mockito::Matcher::Any)
                 .expect(0)
@@ -5834,6 +5885,69 @@ mod review_regressions {
                     let observed = writes.lock().expect("writes").clone();
                     assert!(observed.is_empty(), "unknown runtime prerequisite changed org policy for HTTP{status}: {observed:?}");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_visibility_cannot_be_laundered_through_actual_export() {
+        for permissions in [
+            "default_workflow_permissions: write, can_approve_pull_request_reviews: false",
+            "default_workflow_permissions: read, can_approve_pull_request_reviews: true",
+        ] {
+            for settings in [
+                "private: \"true\"",
+                "private: \"false\"",
+                "private: null",
+                "private: 1",
+                "private: []",
+                "visibility: private, private: false",
+                "visibility: public, private: true",
+                "visibility: internal, private: false",
+                "visibility: false",
+                "visibility: invalid",
+                "visibility: private, archived: \"false\"",
+                "visibility: private, archived: null",
+            ] {
+                let mut server = mockito::Server::new_async().await;
+                let reads = server
+                    .mock("GET", mockito::Matcher::Any)
+                    .with_status(418)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let _fixture = export_fixture(&mut server, "r").await;
+                let writes = Arc::new(Mutex::new(Vec::new()));
+                let _put = record(
+                    &mut server,
+                    &writes,
+                    "PUT",
+                    "/orgs/o/actions/permissions/workflow",
+                )
+                .await;
+                let original = format!("org: o\nactions: {{{permissions}}}\nrepos:\n- name: r\n  settings: {{{settings}}}\n");
+                let saved = file(&original);
+                let path = saved.path().to_str().expect("path");
+                assert!(
+                    client(&server).sync(path, false).await.is_err(),
+                    "direct validation: {settings}"
+                );
+                let exported = client(&server).generate_config_and_write(path, false).await;
+                if exported.is_ok() {
+                    drop(client(&server).sync(path, false).await);
+                }
+                assert!(
+                    exported.is_err(),
+                    "export laundered {settings}; writes {:?}; file {}",
+                    *writes.lock().expect("writes"),
+                    std::fs::read_to_string(path).expect("file")
+                );
+                assert_eq!(
+                    std::fs::read_to_string(path).expect("original file"),
+                    original
+                );
+                assert!(writes.lock().expect("writes").is_empty());
+                reads.assert_async().await;
             }
         }
     }

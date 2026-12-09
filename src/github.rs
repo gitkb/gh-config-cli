@@ -1124,6 +1124,10 @@ impl GitHubClient {
             Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
+        if let Some(file) = file.as_ref() {
+            check_archived(file)?;
+            check_access_levels(file)?;
+        }
         let (mut config, mut unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
         let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread).await?;
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
@@ -1941,10 +1945,10 @@ fn next_page(headers: &reqwest::header::HeaderMap) -> AppResult<Option<String>> 
                     anchored = true;
                 }
             }
-            if relation.as_deref().is_some_and(|rel| {
-                rel.split_ascii_whitespace()
-                    .any(|rel| rel.eq_ignore_ascii_case("next"))
-            }) {
+            // RFC 8288 requires rel on each link-value. Missing metadata cannot
+            // establish that a GitHub inventory is complete.
+            let relation = relation.ok_or_else(invalid)?;
+            if relation.split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("next")) {
                 if anchored {
                     return Err(AppError::GitHubApi(
                         "Cannot verify an anchored Link pagination context".into(),
@@ -1991,6 +1995,7 @@ mod tests {
             "</next>; rel=\"next", "</next>; rel=", "</next>; rel=\"\"",
             "</next>; rel=\"next,next\"", "</next>; rel=\"next;prev\"",
             "</next>; rel=\"   \"", "</next>; rel=\"next_next\"",
+            "</next>", "</next>; title=\"next page\"", "</next>; anchor=\"/next\"",
             "next; rel=next", "</next> rel=next", "</next>; rel=next; rel=prev",
             "</next>; rel=next;", "</next>; rel=next; anchor=\"/other\"",
             "<broken", "></next>; rel=next", "</next>; rel=next; title=bad value",
