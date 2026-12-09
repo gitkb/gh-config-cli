@@ -1665,6 +1665,7 @@ impl GitHubClient {
             return Err(AppError::Config(format!("Config organization {} does not match client organization {}", local_config.org, self.org)));
         }
         check_archived(local_config)?;
+        check_access_levels(local_config)?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
@@ -1699,10 +1700,33 @@ impl GitHubClient {
         // GitHub's side leaves out defaults such as `archived: false`; where the local config names one, show the
         // real value. A repo archived on GitHub whose config leaves `archived` out still shows `- archived: true`:
         // like any setting, that's what sync-from-org would add.
-        for local in &diff_local_config.repos {
+        for local in &mut diff_local_config.repos {
             if let Some(remote) = diff_github_config.repos.iter_mut().find(|r| r.name == local.name) {
                 for (key, default) in omitted_defaults().into_iter().filter(|(k, _)| local.settings.contains_key(*k)) {
                     remote.settings.entry(key.to_string()).or_insert(default);
+                }
+                // Compare runtime visibility aliases using exact reconciled visibility:
+                // GitHub's private:true also describes internal repositories.
+                if let Some(target) = actions::requested_visibility(local)?.map(str::to_string) {
+                    let live = remote.visibility.clone().ok_or_else(|| AppError::GitHubApi(format!("Repo {}: unable to compare runtime visibility", local.name)))?;
+                    local.settings.remove("private");
+                    local.settings.insert("visibility".into(), serde_yaml::Value::String(target));
+                    remote.settings.remove("private");
+                    remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
+                }
+                if local.settings.contains_key("enabled") {
+                    let live = self.get(&format!("{}/repos/{}/{}/actions/permissions", self.api_url, self.org, local.name)).await;
+                    let enabled = async {
+                        let value: serde_json::Value = serde_json::from_str(&live?.text().await?)?;
+                        value.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| AppError::GitHubApi(format!("Repo {}: unreadable Actions enablement", local.name)))
+                    }.await;
+                    match enabled {
+                        Ok(enabled) => { remote.settings.insert("enabled".into(), serde_yaml::Value::Bool(enabled)); },
+                        Err(error) => {
+                            error!("Repo {}: cannot compare Actions enablement: {}", local.name, error);
+                            unread.push(format!("{} (Actions enablement)", local.name));
+                        }
+                    }
                 }
             }
         }
