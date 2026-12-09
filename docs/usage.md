@@ -221,7 +221,7 @@ to see all available options and commands.
 
 ### Actions security drift guard
 
-`gh-config diff config.yaml --security-only` reads only explicitly declared Actions security policies. Exit codes are **0** for a match, **1** for drift, and **2** for API, authentication, or validation errors. It performs no writes. Use it before automatic configuration import; any nonzero result needs attention.
+`gh-config diff config.yaml --security-only` reads explicitly declared Actions security policies plus admission state required for guarded creation and visibility transitions. Reading an omitted policy for safety does not manage or write that policy. Exit codes are **0** for a match, **1** for drift, and **2** for API, authentication, or validation errors. It performs no writes. Use it before automatic configuration import; any nonzero result needs attention.
 
 Security fields are persisted intent: `sync-from-org` preserves the file's declared organization Actions settings, named runner groups, and per-repository workflow defaults. It never silently imports a weaker live policy over them. Both ordinary `diff` and the security-only guard still compare against live policy.
 

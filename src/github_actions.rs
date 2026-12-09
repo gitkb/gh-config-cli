@@ -70,6 +70,31 @@ fn normalized_policy(mut policy: SelfHostedRunners) -> SelfHostedRunners {
     policy
 }
 
+/// A replacement must satisfy the same existence contract as an initially missing repository.
+pub(super) fn requires_existing_security_scope(config: &Config, repo: &Repo) -> AppResult<bool> {
+    Ok(repo.actions.as_ref().is_some_and(|p| p.is_managed())
+        || config
+            .actions
+            .as_ref()
+            .and_then(|p| p.self_hosted_runners.as_ref())
+            .is_some_and(|p| {
+                p.enabled_repositories == RunnerAdmission::Selected
+                    && p.selected_repositories
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&repo.name))
+            })
+        || config
+            .actions
+            .as_ref()
+            .is_some_and(|p| p.approval_policy.is_some())
+            && (repo.visibility.as_deref() == Some("public")
+                || written_public(repo)? == Some(true)))
+}
+
+pub(super) fn missing_security_scope(repo: &Repo) -> AppError {
+    AppError::GitHubApi(format!("Repo {} is missing or inaccessible; cannot verify its managed security policy or treat a replacement as the previously verified repository. Create the repository first without repository workflow/runner-selection policy. Public fork-approval scope requires a separate Actions disabled staged transition.", repo.name))
+}
+
 impl GitHubClient {
     async fn actions_value(&self, path: &str) -> AppResult<serde_json::Value> {
         let url = format!("{}{}", self.api_url, path);
@@ -265,7 +290,10 @@ impl GitHubClient {
                 .find(|r| r.name.eq_ignore_ascii_case(&repo.name));
             let id = if let Some(live) = live {
                 Some(live.id)
-            } else if archived(&repo.settings, &repo.name)? == Some(false) {
+            } else if archived(&repo.settings, &repo.name)? == Some(false)
+                || written_public(repo)?.is_some()
+                || repo.visibility.as_deref() == Some("public")
+            {
                 let state = match self.get_repo_settings(&repo.name).await {
                     Ok(state) => Some(state),
                     Err(AppError::GitHubResponse {
@@ -421,7 +449,11 @@ impl GitHubClient {
             || config
                 .repos
                 .iter()
-                .any(|r| r.actions.as_ref().is_some_and(|a| a.is_managed()));
+                .any(|r| r.actions.as_ref().is_some_and(|a| a.is_managed()))
+            || config.repos.len() > 1
+                && config.repos.iter().any(|r| {
+                    r.settings.contains_key("visibility") || r.settings.contains_key("private")
+                });
         let inventory: Vec<AdmissionRepo> = if needs_inventory {
             self.get_all(&format!(
                 "{}/orgs/{}/repos?type=all&per_page=100",
@@ -436,6 +468,13 @@ impl GitHubClient {
         } else {
             std::collections::BTreeMap::new()
         };
+        for (index, repo) in config.repos.iter().enumerate() {
+            if !configured.values().any(|known| *known == index)
+                && requires_existing_security_scope(config, repo)?
+            {
+                return Err(missing_security_scope(repo));
+            }
+        }
         if let Some(policy) = desired_admission.filter(|p| !p.selected_repositories.is_empty()) {
             for name in &policy.selected_repositories {
                 let matches: Vec<_> = inventory
@@ -1097,10 +1136,18 @@ impl GitHubClient {
             .and_then(|a| a.self_hosted_runners.as_ref())
             .map(|a| a.selected_repositories.clone())
             .unwrap_or_default();
+        let fork_scope = file
+            .actions
+            .as_ref()
+            .is_some_and(|a| a.approval_policy.is_some());
         let mut names: Vec<_> = file
             .repos
             .iter()
-            .filter(|r| r.actions.as_ref().is_some_and(|a| a.is_managed()))
+            .filter(|r| {
+                r.actions.as_ref().is_some_and(|a| a.is_managed())
+                    || fork_scope
+                        && r.settings.get("archived").and_then(|v| v.as_bool()) == Some(false)
+            })
             .map(|r| r.name.clone())
             .chain(selected)
             .collect();
@@ -1233,7 +1280,12 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(&repo.name));
         repo.actions = declared.and_then(|r| r.actions.clone());
-        if repo.actions.as_ref().is_some_and(|a| a.is_managed())
+        if (repo.actions.as_ref().is_some_and(|a| a.is_managed())
+            || file
+                .actions
+                .as_ref()
+                .is_some_and(|a| a.approval_policy.is_some())
+                && repo.visibility.as_deref() == Some("public"))
             && declared.is_some_and(|r| {
                 r.settings.get("archived").and_then(|v| v.as_bool()) == Some(false)
             })
@@ -1244,11 +1296,14 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
     }
     // A declaration for a repository not created yet (or deleted remotely) is
     // still security intent. Do not drop the entire entry while exporting live state.
-    for declared in file
-        .repos
-        .iter()
-        .filter(|r| r.actions.as_ref().is_some_and(|a| a.is_managed()))
-    {
+    for declared in file.repos.iter().filter(|r| {
+        r.actions.as_ref().is_some_and(|a| a.is_managed())
+            || file
+                .actions
+                .as_ref()
+                .is_some_and(|a| a.approval_policy.is_some())
+                && r.settings.get("archived").and_then(|v| v.as_bool()) == Some(false)
+    }) {
         if !config
             .repos
             .iter()
@@ -2204,7 +2259,252 @@ mod review_regressions {
         next.assert_async().await;
     }
 
+    #[tokio::test]
+    async fn publication_alias_cannot_follow_a_separate_canonical_unarchive() {
+        for fork_policy in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let state = json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":true});
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([state.clone()]),
+            )
+            .await;
+            let _alias = get(&mut server, "/repos/o/old", state.clone()).await;
+            let _canonical = get(&mut server, "/repos/o/new", state).await;
+            let patch = server
+                .mock("PATCH", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let put = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let org = if fork_policy {
+                "actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\n"
+            } else {
+                ""
+            };
+            let config = file(&format!("org: o\n{org}repos:\n- name: new\n  settings: {{archived: false}}\n- name: old\n  settings: {{visibility: public}}\n"));
+            let error = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await
+                .expect_err("same physical repository cannot have staged declarations");
+            assert!(
+                error.to_string().contains("same canonical repository"),
+                "{error}"
+            );
+            patch.assert_async().await;
+            put.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_only_public_alias_preserves_existing_private_identity() {
+        let mut server = mockito::Server::new_async().await;
+        let state = json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":false});
+        let _inventory = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([state.clone()]),
+        )
+        .await;
+        let _alias = get(&mut server, "/repos/o/old", state.clone()).await;
+        let _canonical = get(&mut server, "/repos/o/new", state).await;
+        let _org = get(
+            &mut server,
+            "/orgs/o/actions/permissions/workflow",
+            json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),
+        )
+        .await;
+        let _approval = get(
+            &mut server,
+            "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+            json!({"approval_policy":"all_external_contributors"}),
+        )
+        .await;
+        let effective = server
+            .mock(
+                "GET",
+                "/repos/o/new/actions/permissions/fork-pr-contributor-approval",
+            )
+            .expect(0)
+            .create_async()
+            .await;
+        let config = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: old\n  visibility: public\n");
+        client(&server)
+            .sync(config.path().to_str().expect("path"), false)
+            .await
+            .expect("creation-only field does not publish existing private alias");
+        effective.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn runtime_missing_security_repository_never_recreates_a_replacement() {
+        for scope in ["workflow", "fork", "selection"] {
+            for dry_run in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let private = scope != "fork";
+                let _inventory = get(
+                    &mut server,
+                    "/orgs/o/repos?type=all&per_page=100",
+                    json!([{"id":7,"name":"r","private":private}]),
+                )
+                .await;
+                let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                let _approval = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                    json!({"approval_policy":"all_external_contributors"}),
+                )
+                .await;
+                let _effective = get(
+                    &mut server,
+                    "/repos/o/r/actions/permissions/fork-pr-contributor-approval",
+                    json!({"approval_policy":"all_external_contributors"}),
+                )
+                .await;
+                let _runners = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/self-hosted-runners",
+                    json!({"enabled_repositories":"selected"}),
+                )
+                .await;
+                let _selected = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+                    json!({"total_count":1,"repositories":[{"id":7,"name":"r"}]}),
+                )
+                .await;
+                let missing = server
+                    .mock("GET", "/repos/o/r")
+                    .with_status(404)
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let post = server
+                    .mock("POST", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let put = server
+                    .mock("PUT", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let yaml = match scope {
+                    "workflow" => "org: o\nrepos:\n- name: r\n  visibility: private\n  actions: {default_workflow_permissions: read}\n",
+                    "fork" => "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: r\n  visibility: public\n",
+                    _ => "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}}\nrepos:\n- name: r\n  visibility: private\n",
+                };
+                let config = file(yaml);
+                let error = client(&server)
+                    .sync(config.path().to_str().expect("path"), dry_run)
+                    .await
+                    .expect_err("replacement cannot inherit checked identity");
+                assert!(
+                    error.to_string().contains("replacement"),
+                    "{scope}: {error}"
+                );
+                missing.assert_async().await;
+                post.assert_async().await;
+                put.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn generic_inventory_repeated_next_page_is_rejected_without_a_second_request() {
+        let mut server = mockito::Server::new_async().await;
+        let page = server
+            .mock("GET", "/inventory")
+            .with_header(
+                "link",
+                &format!("<{}/inventory>; rel=\"next\"", server.url()),
+            )
+            .with_body("[]")
+            .expect(1)
+            .create_async()
+            .await;
+        let error = client(&server)
+            .get_all::<serde_json::Value>(&format!("{}/inventory", server.url()))
+            .await
+            .expect_err("cycle must terminate");
+        assert!(error
+            .to_string()
+            .contains("Repeated GitHub inventory page URL"));
+        page.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn actual_export_preserves_fork_only_unarchive_intent_including_completed_aliases() {
+        for (name, opt_in) in [("new", true), ("old", true), ("new", false)] {
+            let mut server = mockito::Server::new_async().await;
+            let _fixture = export_fixture_state(&mut server, "new", true).await;
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([{"id":7,"name":"new","private":false,"archived":true}]),
+            )
+            .await;
+            let _org = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let _effective = get(
+                &mut server,
+                "/repos/o/new/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"first_time_contributors"}),
+            )
+            .await;
+            let _alias = get(&mut server, "/repos/o/old", json!({"id":7,"name":"new","full_name":"o/new","private":false,"visibility":"public","archived":true})).await;
+            let settings = if opt_in {
+                "  settings: {archived: false}\n"
+            } else {
+                ""
+            };
+            let saved = file(&format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}}\nrepos:\n- name: {name}\n{settings}"));
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("actual fork-only export");
+            let exported = Config::from_yaml_str(
+                &std::fs::read_to_string(path).expect("read export"),
+                "export",
+            )
+            .expect("reload actual YAML");
+            assert_eq!(exported.repos.len(), 1);
+            assert_eq!(exported.repos[0].name, "new");
+            assert_eq!(
+                exported.repos[0]
+                    .settings
+                    .get("archived")
+                    .and_then(|v| v.as_bool()),
+                Some(!opt_in)
+            );
+            assert!(exported.repos[0].actions.is_none());
+            assert_eq!(
+                exported.actions.as_ref().and_then(|a| a.approval_policy),
+                Some(ForkApprovalPolicy::AllExternalContributors)
+            );
+        }
+    }
+
     async fn export_fixture(server: &mut mockito::ServerGuard, name: &str) -> Vec<mockito::Mock> {
+        export_fixture_state(server, name, false).await
+    }
+
+    async fn export_fixture_state(
+        server: &mut mockito::ServerGuard,
+        name: &str,
+        archived: bool,
+    ) -> Vec<mockito::Mock> {
         let mut mocks = Vec::new();
         for (path, body) in [
             (
@@ -2214,12 +2514,12 @@ mod review_regressions {
             ("/orgs/o/teams?per_page=100".to_string(), json!([])),
             (
                 "/orgs/o/repos?per_page=100".to_string(),
-                json!([{"id":7,"name":name,"private":false}]),
+                json!([{"id":7,"name":name,"private":false,"archived":archived}]),
             ),
             ("/orgs/o/members?per_page=100".to_string(), json!([])),
             (
                 format!("/repos/o/{name}"),
-                json!({"id":7,"name":name,"full_name":format!("o/{name}"),"private":false,"visibility":"public"}),
+                json!({"id":7,"name":name,"full_name":format!("o/{name}"),"private":false,"visibility":"public","archived":archived}),
             ),
             (format!("/repos/o/{name}/hooks?per_page=100"), json!([])),
             (
@@ -3432,6 +3732,11 @@ mod canonical_identity_tests {
         let _alias = server
             .mock("GET", "/repos/o/old-name")
             .with_body(r#"{"id":7,"name":"canonical","full_name":"o/canonical","private":true,"visibility":"private"}"#)
+            .create_async()
+            .await;
+        let _canonical = server
+            .mock("GET", "/repos/o/canonical")
+            .with_body(r#"{"id":7,"name":"canonical","full_name":"o/canonical","private":true,"visibility":"private","archived":false}"#)
             .create_async()
             .await;
         let _policy = server

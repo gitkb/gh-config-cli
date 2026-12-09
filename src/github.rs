@@ -454,7 +454,11 @@ impl GitHubClient {
     async fn get_all<T: DeserializeOwned>(&self, url: &str) -> AppResult<Vec<T>> {
         let mut items = Vec::new();
         let mut next = Some(url.to_string());
+        let mut visited = HashSet::new();
         while let Some(url) = next {
+            if !visited.insert(url.clone()) {
+                return Err(AppError::GitHubApi(format!("Repeated GitHub inventory page URL {url}")));
+            }
             let response = self.get(&url).await?;
             next = match next_page(response.headers()) {
                 None => None,
@@ -1523,6 +1527,9 @@ impl GitHubClient {
             let mut current = match found {
                 Some(current) => current,
                 None => {
+                    if actions::requires_existing_security_scope(&config, repo)? {
+                        return Err(actions::missing_security_scope(repo));
+                    }
                     if !dry_run {
                         self.verify_creation_admission(repo, config.actions.as_ref().and_then(|actions| actions.self_hosted_runners.as_ref())).await?;
                     }
@@ -1888,8 +1895,9 @@ mod tests {
             }
         }
         let page = |n: usize| if n == 1 { "/orgs/o/repos?per_page=100".to_string() } else { format!("/orgs/o/repos?per_page=100&page={n}") };
+        let mut inventory = Vec::new();
         for (i, (name, fields)) in repos.iter().enumerate() {
-            let mut repo = json!({"name": name, "full_name": format!("o/{name}"), "private": false, "visibility": "public", "archived": false,
+            let mut repo = json!({"id": i + 1, "name": name, "full_name": format!("o/{name}"), "private": false, "visibility": "public", "archived": false,
                 "allow_merge_commit": false, "allow_squash_merge": true, "allow_rebase_merge": true});
             for (key, value) in fields.as_object().expect("repo fields") {
                 repo[key] = value.clone();
@@ -1898,6 +1906,7 @@ mod tests {
                 let url = format!("/repos/o/{name}/actions/permissions/access");
                 mocks.push(server.mock("GET", url.as_str()).with_body(json!({ ACCESS_LEVEL: level }).to_string()).create_async().await);
             }
+            inventory.push(repo.clone());
             let mut list = server.mock("GET", page(i + 1).as_str()).with_body(json!([{"name": name, "private": repo["private"]}]).to_string());
             if i + 1 < repos.len() {
                 list = list.with_header("link", &format!(r#"<{0}{1}>; rel="next", <{0}{2}>; rel="last""#, server.url(), page(i + 2), page(repos.len())));
@@ -1909,6 +1918,7 @@ mod tests {
                 mocks.extend(mock_rulesets(server, name, rulesets).await);
             }
         }
+        mocks.push(server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!(inventory).to_string()).create_async().await);
         mocks
     }
 
@@ -2432,6 +2442,9 @@ assignments:
     #[tokio::test]
     async fn sync_creates_a_missing_repo_and_a_dry_run_only_says_so() {
         let mut server = mockito::Server::new_async().await;
+        // Organization defaults alone do not make a repository policy-managed.
+        let _defaults = server.mock("GET", "/orgs/o/actions/permissions/workflow")
+            .with_body(r#"{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}"#).create_async().await;
         // Missing for the dry run and for the real run's first read; there once created.
         let _missing = server.mock("GET", "/repos/o/new").with_status(404).with_body(r#"{"message":"Not Found"}"#).expect(2).create_async().await;
         let _created = server.mock("GET", "/repos/o/new")
@@ -2441,7 +2454,7 @@ assignments:
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let _post = record(&mut server, &writes, "POST", "/orgs/o/repos").await;
         let _patch = record(&mut server, &writes, "PATCH", "/repos/o/new").await;
-        let config = write_file("org: o\nrepos:\n- name: new\n  visibility: private\n  settings: {allow_auto_merge: true}\n");
+        let config = write_file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: new\n  visibility: private\n  settings: {allow_auto_merge: true}\n");
         let path = config.path().to_str().expect("utf-8 path");
 
         client(&server).sync(path, true).await.expect("dry run");
