@@ -37,26 +37,39 @@ struct LiveGroup {
     id: u64,
     name: String,
     allows_public_repositories: bool,
+    #[serde(default)]
     restricted_to_workflows: bool,
-    selected_workflows: Vec<String>,
+    #[serde(default, deserialize_with = "present_workflows")]
+    selected_workflows: Option<Vec<String>>,
     #[serde(default)]
     inherited: bool,
     #[serde(default)]
     workflow_restrictions_read_only: bool,
 }
 
+fn present_workflows<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(deserializer).map(Some)
+}
+
 impl LiveGroup {
-    fn policy(&self) -> RunnerGroup {
-        RunnerGroup {
+    fn policy(&self) -> AppResult<RunnerGroup> {
+        Ok(RunnerGroup {
             name: self.name.clone(),
             allows_public_repositories: self.allows_public_repositories,
             restricted_to_workflows: self.restricted_to_workflows,
             selected_workflows: if self.restricted_to_workflows {
-                sorted(&self.selected_workflows)
+                sorted(self.selected_workflows.as_ref().ok_or_else(|| {
+                    AppError::GitHubApi(format!(
+                        "Runner group `{}` omits its restricted workflow list",
+                        self.name
+                    ))
+                })?)
             } else {
                 Vec::new()
             },
-        }
+        })
     }
 }
 
@@ -419,6 +432,54 @@ impl GitHubClient {
         Ok(plan)
     }
 
+    async fn validate_runner_selections(
+        &self,
+        config: &Config,
+        inventory: &[AdmissionRepo],
+        configured: &std::collections::BTreeMap<u64, usize>,
+        policy: &SelfHostedRunners,
+    ) -> AppResult<Vec<u64>> {
+        let mut selected_ids = Vec::new();
+        for name in &policy.selected_repositories {
+            let matches: Vec<_> = inventory
+                .iter()
+                .filter(|r| r.name.eq_ignore_ascii_case(name))
+                .collect();
+            let [live] = matches.as_slice() else {
+                return Err(AppError::Config(format!("Runner admission selects {name}, which is missing, inaccessible, or ambiguous in the live organization inventory")));
+            };
+            let desired = configured.get(&live.id).map(|index| &config.repos[*index]);
+            if desired.is_some_and(|r| r.visibility.as_deref().is_some_and(|v| v != "private")) {
+                let visibility = desired
+                    .and_then(|r| r.visibility.as_deref())
+                    .unwrap_or("unknown");
+                return Err(AppError::Config(format!("Runner admission selects {name}, whose top-level visibility is {visibility}. That field is creation-only for an existing repository, but selected-private admission requires a private declaration. Set visibility: private or remove the repository from admission.")));
+            }
+            let visibility = if live.private && live.visibility.is_none() {
+                self.get_repo_settings(name)
+                    .await?
+                    .get("visibility")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            } else {
+                live.visibility.clone()
+            };
+            if !live.private
+                || visibility.as_deref() != Some("private")
+                || desired.is_some_and(|r| {
+                    r.settings
+                        .get("visibility")
+                        .is_some_and(|v| v.as_str() != Some("private"))
+                })
+                || desired.map(written_public).transpose()?.flatten() == Some(true)
+            {
+                return Err(AppError::Config(format!("Runner admission selects {name}, which is public/internal, has unverifiable private visibility, or is being made non-private. Remove it from actions.self_hosted_runners.selected_repositories before publishing it.")));
+            }
+            selected_ids.push(live.id);
+        }
+        Ok(selected_ids)
+    }
+
     /// Preflight *all* security policy reads and validation before performing any writes.
     pub(super) async fn plan_actions_policy(
         &self,
@@ -476,47 +537,9 @@ impl GitHubClient {
             }
         }
         if let Some(policy) = desired_admission.filter(|p| !p.selected_repositories.is_empty()) {
-            for name in &policy.selected_repositories {
-                let matches: Vec<_> = inventory
-                    .iter()
-                    .filter(|r| r.name.eq_ignore_ascii_case(name))
-                    .collect();
-                let [live] = matches.as_slice() else {
-                    return Err(AppError::Config(format!("Runner admission selects {name}, which is missing, inaccessible, or ambiguous in the live organization inventory")));
-                };
-                let desired = config
-                    .repos
-                    .iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(name));
-                if desired.is_some_and(|r| r.visibility.as_deref().is_some_and(|v| v != "private"))
-                {
-                    let visibility = desired
-                        .and_then(|r| r.visibility.as_deref())
-                        .unwrap_or("unknown");
-                    return Err(AppError::Config(format!("Runner admission selects {name}, whose top-level visibility is {visibility}. That field is creation-only for an existing repository, but selected-private admission requires a private declaration. Set visibility: private or remove the repository from admission.")));
-                }
-                let visibility = if live.private && live.visibility.is_none() {
-                    self.get_repo_settings(name)
-                        .await?
-                        .get("visibility")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                } else {
-                    live.visibility.clone()
-                };
-                if !live.private
-                    || visibility.as_deref() != Some("private")
-                    || desired.is_some_and(|r| {
-                        r.settings
-                            .get("visibility")
-                            .is_some_and(|v| v.as_str() != Some("private"))
-                    })
-                    || desired.map(written_public).transpose()?.flatten() == Some(true)
-                {
-                    return Err(AppError::Config(format!("Runner admission selects {name}, which is public/internal, has unverifiable private visibility, or is being made non-private. Remove it from actions.self_hosted_runners.selected_repositories before publishing it.")));
-                }
-                selected_ids.push(live.id);
-            }
+            selected_ids = self
+                .validate_runner_selections(config, &inventory, &configured, policy)
+                .await?;
         }
         // Also protect visibility changes when this config does not manage runner admission.
         let mut publishes = Vec::new();
@@ -536,10 +559,20 @@ impl GitHubClient {
                 continue;
             }
             match self.get_repo_settings(&repo.name).await {
-                Ok(state)
-                    if (writes_public || writes_internal)
-                        && state.get("private").and_then(|v| v.as_bool()) == Some(true) =>
-                {
+                Ok(state) if writes_public || writes_internal => {
+                    let visibility = state.get("visibility").and_then(|v| v.as_str());
+                    let private = state.get("private").and_then(|v| v.as_bool());
+                    if state.contains_key("private") && private.is_none()
+                        || state.contains_key("visibility")
+                            && !matches!(visibility, Some("public" | "private" | "internal"))
+                        || visibility.is_some_and(|v| private.is_some_and(|p| p != (v != "public")))
+                        || visibility.is_none() && private.is_none()
+                    {
+                        return Err(AppError::GitHubApi(format!("Repo {}: unverifiable or inconsistent live visibility before changing visibility", repo.name)));
+                    }
+                    if visibility == Some("public") || private == Some(false) {
+                        continue;
+                    }
                     if archived(&state, &repo.name)? == Some(true)
                         && archived(&repo.settings, &repo.name)? != Some(false)
                     {
@@ -717,7 +750,7 @@ impl GitHubClient {
                 };
                 let mut desired = desired.clone();
                 desired.selected_workflows.sort();
-                if live.policy() == desired {
+                if live.policy()? == desired {
                     continue;
                 }
                 if live.inherited || live.workflow_restrictions_read_only {
@@ -1016,8 +1049,29 @@ impl GitHubClient {
                         }
                     };
                 }
-                if declared.self_hosted_runners.is_some() {
-                    actions.self_hosted_runners = match self.runner_policy().await {
+                if let Some(desired) = declared.self_hosted_runners.as_ref() {
+                    actions.self_hosted_runners = match async {
+                        let policy = self.runner_policy().await?;
+                        if !policy.selected_repositories.is_empty()
+                            || !desired.selected_repositories.is_empty()
+                        {
+                            let inventory: Vec<AdmissionRepo> = self
+                                .get_all(&format!(
+                                    "{}/orgs/{}/repos?type=all&per_page=100",
+                                    self.api_url, self.org
+                                ))
+                                .await?;
+                            let configured =
+                                self.configured_repository_ids(file, &inventory).await?;
+                            self.validate_runner_selections(file, &inventory, &configured, desired)
+                                .await?;
+                            self.validate_runner_selections(file, &inventory, &configured, &policy)
+                                .await?;
+                        }
+                        Ok::<_, AppError>(policy)
+                    }
+                    .await
+                    {
                         Ok(policy) => Some(policy),
                         Err(e) => {
                             error!("Unable to read repository runner admission: {e}");
@@ -1074,7 +1128,13 @@ impl GitHubClient {
                         declared
                             .iter()
                             .map(|g| match groups.iter().find(|r| r.name == g.name) {
-                                Some(live) => live.policy(),
+                                Some(live) => match live.policy() {
+                                    Ok(policy) => policy,
+                                    Err(error) => {
+                                        unread.push(format!("runner group `{}`: {error}", g.name));
+                                        g.clone()
+                                    }
+                                },
                                 None => {
                                     unread.push(format!("runner group `{}` is missing", g.name));
                                     g.clone()
@@ -2536,6 +2596,89 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn actual_export_round_trips_numeric_retained_team_and_member_names() {
+        for fork_only in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let mut mocks = Vec::new();
+            for (path, body) in [
+                (
+                    "/orgs/o/actions/permissions/workflow",
+                    json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),
+                ),
+                (
+                    "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                    json!({"approval_policy":"all_external_contributors"}),
+                ),
+                ("/orgs/o/teams?per_page=100", json!([{"id":9,"slug":"ops"}])),
+                ("/orgs/o/teams/ops/members?per_page=100", json!([])),
+                ("/orgs/o/teams/ops/repos?per_page=100", json!([])),
+                ("/orgs/o/repos?per_page=100", json!([])),
+                ("/orgs/o/members?per_page=100", json!([])),
+            ] {
+                mocks.push(get(&mut server, path, body).await);
+            }
+            let _missing = server
+                .mock("GET", "/repos/o/missing")
+                .with_status(404)
+                .create_async()
+                .await;
+            let _other = server
+                .mock("GET", "/repos/o/other")
+                .with_status(404)
+                .create_async()
+                .await;
+            let org_policy = if fork_only {
+                "actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\n"
+            } else {
+                ""
+            };
+            let repo_policy = if fork_only {
+                ""
+            } else {
+                "  actions: {default_workflow_permissions: read}\n"
+            };
+            let saved = file(&format!("org: o\n{org_policy}teams:\n- {{name: ops, members: [do-not-restore]}}\n- {{name: '2026', members: ['2027']}}\n- {{name: unused, members: [eve]}}\nrepos:\n- name: missing\n{repo_policy}  settings: {{archived: false}}\n  required_checks: [CI]\n  required_checks_bypass:\n  - {{team: '2026', mode: pull_request}}\n  - {{team: ops, mode: always}}\n- name: other\n{repo_policy}  settings: {{archived: false}}\n  required_checks: [CI]\n  required_checks_bypass:\n  - {{team: '2026', mode: always}}\n"));
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("retained repository dependencies remain loadable");
+            let exported =
+                Config::from_file_with_defaults(path, None).expect("reload actual export");
+            assert_eq!(exported.repos.len(), 2);
+            assert_eq!(
+                exported.teams.len(),
+                2,
+                "only referenced missing teams are retained, once"
+            );
+            assert!(
+                exported
+                    .teams
+                    .iter()
+                    .find(|team| team.name == "ops")
+                    .expect("live team")
+                    .members
+                    .is_empty(),
+                "live membership is not overwritten"
+            );
+            assert_eq!(
+                exported
+                    .teams
+                    .iter()
+                    .find(|team| team.name == "2026")
+                    .expect("declared dependency")
+                    .members,
+                ["2027"]
+            );
+            assert!(exported.repos.iter().all(|repo| repo
+                .settings
+                .get("archived")
+                .and_then(|v| v.as_bool())
+                == Some(false)));
+        }
+    }
+
+    #[tokio::test]
     async fn actual_export_preserves_fork_only_unarchive_intent_including_completed_aliases() {
         for (name, opt_in) in [("new", true), ("old", true), ("new", false)] {
             let mut server = mockito::Server::new_async().await;
@@ -2601,7 +2744,27 @@ mod review_regressions {
         name: &str,
         archived: bool,
     ) -> Vec<mockito::Mock> {
+        export_fixture_visibility(server, name, archived, "public").await
+    }
+
+    async fn export_fixture_visibility(
+        server: &mut mockito::ServerGuard,
+        name: &str,
+        archived: bool,
+        visibility: &str,
+    ) -> Vec<mockito::Mock> {
         let mut mocks = Vec::new();
+        let private = visibility != "public";
+        if private {
+            mocks.push(
+                get(
+                    server,
+                    &format!("/repos/o/{name}/actions/permissions/access"),
+                    json!({"access_level":"none"}),
+                )
+                .await,
+            );
+        }
         for (path, body) in [
             (
                 "/orgs/o/actions/permissions/workflow".to_string(),
@@ -2610,12 +2773,12 @@ mod review_regressions {
             ("/orgs/o/teams?per_page=100".to_string(), json!([])),
             (
                 "/orgs/o/repos?per_page=100".to_string(),
-                json!([{"id":7,"name":name,"private":false,"archived":archived}]),
+                json!([{"id":7,"name":name,"private":private,"visibility":visibility,"archived":archived}]),
             ),
             ("/orgs/o/members?per_page=100".to_string(), json!([])),
             (
                 format!("/repos/o/{name}"),
-                json!({"id":7,"name":name,"full_name":format!("o/{name}"),"private":false,"visibility":"public","archived":archived}),
+                json!({"id":7,"name":name,"full_name":format!("o/{name}"),"private":private,"visibility":visibility,"archived":archived}),
             ),
             (format!("/repos/o/{name}/hooks?per_page=100"), json!([])),
             (
@@ -3547,7 +3710,7 @@ mod review_regressions {
                 .with_body(metadata.to_string())
                 .create_async()
                 .await;
-            let guarded = visibility != Some("internal");
+            let guarded = matches!(visibility, Some("private") | None);
             let policy = server
                 .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
                 .with_body(r#"{"enabled_repositories":"all"}"#)
@@ -3563,7 +3726,13 @@ mod review_regressions {
             let path = config.path().to_str().expect("path");
             let result = client(&server).sync(path, false).await;
             let drift = client(&server).diff_security(path).await;
-            if guarded {
+            if visibility == Some("public") {
+                assert!(result
+                    .expect_err("inconsistent visibility")
+                    .to_string()
+                    .contains("inconsistent live visibility"));
+                assert!(drift.is_err());
+            } else if guarded {
                 assert!(result
                     .expect_err("possible widening still guarded")
                     .to_string()
@@ -3802,6 +3971,180 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn visibility_transitions_without_private_flag_are_guarded_or_fail_verification() {
+        for target in ["public", "internal"] {
+            for visibility in [Some("private"), None, Some("unknown")] {
+                let mut server = mockito::Server::new_async().await;
+                let mut metadata = json!({"id":7,"name":"r","full_name":"o/r","archived":false});
+                if let Some(visibility) = visibility {
+                    metadata["visibility"] = json!(visibility);
+                }
+                let _metadata = server
+                    .mock("GET", "/repos/o/r")
+                    .with_body(metadata.to_string())
+                    .create_async()
+                    .await;
+                let admission = server
+                    .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                    .with_body(r#"{"enabled_repositories":"all"}"#)
+                    .expect(if visibility == Some("private") { 2 } else { 0 })
+                    .create_async()
+                    .await;
+                let patch = server
+                    .mock("PATCH", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let config = file(&format!(
+                    "org: o\nrepos:\n- name: r\n  settings: {{visibility: {target}}}\n"
+                ));
+                let path = config.path().to_str().expect("path");
+                assert!(client(&server).diff_security(path).await.is_err());
+                assert!(client(&server).sync(path, false).await.is_err());
+                admission.assert_async().await;
+                patch.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn selected_canonical_repository_rejects_public_creation_intent_on_its_alias() {
+        let mut server = mockito::Server::new_async().await;
+        let metadata = json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":false});
+        let _inventory = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([metadata.clone()]),
+        )
+        .await;
+        let _old = get(&mut server, "/repos/o/old", metadata.clone()).await;
+        let _new = get(&mut server, "/repos/o/new", metadata).await;
+        let put = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let patch = server
+            .mock("PATCH", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let config = file("org: o\nactions:\n  default_workflow_permissions: read\n  can_approve_pull_request_reviews: false\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [new]}\nrepos:\n- name: old\n  visibility: public\n");
+        let path = config.path().to_str().expect("path");
+        let error = client(&server)
+            .diff_security(path)
+            .await
+            .expect_err("alias conflict");
+        assert!(
+            error.to_string().contains("top-level visibility is public"),
+            "{error}"
+        );
+        assert!(client(&server)
+            .sync(path, false)
+            .await
+            .expect_err("alias conflict")
+            .to_string()
+            .contains("top-level visibility is public"));
+        put.assert_async().await;
+        patch.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_diff_refuses_internal_or_unreadable_runner_selections() {
+        for visibility in [Some("private"), Some("internal"), None] {
+            let mut server = mockito::Server::new_async().await;
+            let _fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_status(if visibility.is_some() { 200 } else { 403 })
+                .with_body(
+                    json!([{"id":7,"name":"r","private":true,"visibility":visibility}]).to_string(),
+                )
+                .create_async()
+                .await;
+            let _runners = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"selected"}),
+            )
+            .await;
+            let _selected = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+                json!({"total_count":1,"repositories":[{"id":7,"name":"r"}]}),
+            )
+            .await;
+            let saved = file("org: o\nactions:\n  default_workflow_permissions: read\n  can_approve_pull_request_reviews: false\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\n");
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("baseline export");
+            assert_eq!(
+                client(&server).diff(path).await.expect("ordinary diff"),
+                visibility != Some("private")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_group_optional_workflow_fields_follow_pinned_schema_without_hiding_invalid_data(
+    ) {
+        for (extra, valid) in [
+            (json!({}), true),
+            (json!({"restricted_to_workflows":false}), true),
+            (json!({"restricted_to_workflows":true}), false),
+            (
+                json!({"restricted_to_workflows":true,"selected_workflows":[]}),
+                true,
+            ),
+            (json!({"restricted_to_workflows":null}), false),
+            (json!({"restricted_to_workflows":"false"}), false),
+            (json!({"selected_workflows":null}), false),
+            (json!({"selected_workflows":"not-an-array"}), false),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let mut group = json!({"id":1,"name":"Default","allows_public_repositories":false});
+            group
+                .as_object_mut()
+                .expect("group")
+                .extend(extra.as_object().expect("extra").clone());
+            let _groups = get(
+                &mut server,
+                "/orgs/o/actions/runner-groups?per_page=100",
+                json!({"total_count":1,"runner_groups":[group]}),
+            )
+            .await;
+            let config = file("org: o\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n");
+            let path = config.path().to_str().expect("path");
+            let result = client(&server).diff_security(path).await;
+            if valid {
+                assert_eq!(
+                    result.expect("valid workflow response"),
+                    extra["restricted_to_workflows"] == true
+                );
+            } else {
+                assert!(result.is_err(), "malformed or unverifiable restrictions");
+            }
+            let declared = Config::from_file_with_defaults(path, None).expect("config");
+            let mut remote = declared.clone();
+            let mut unread = Vec::new();
+            client(&server)
+                .populate_actions_policy(&mut remote, Some(&declared), &mut unread)
+                .await
+                .expect("ordinary policy read");
+            assert_eq!(unread.is_empty(), valid);
+        }
+        let mut server = mockito::Server::new_async().await;
+        let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"unlisted","allows_public_repositories":false}]})).await;
+        let config = file("org: o\nrunner_groups: []\n");
+        assert!(client(&server)
+            .diff_security(config.path().to_str().expect("path"))
+            .await
+            .expect("valid unlisted group is drift, not a parse error"));
+    }
+
+    #[tokio::test]
     async fn inactive_runner_workflow_selections_do_not_cause_permanent_drift() {
         let mut server = mockito::Server::new_async().await;
         let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":["o/r/.github/workflows/old.yml@main"]}]})).await;
@@ -3861,7 +4204,7 @@ mod canonical_identity_tests {
             .await
             .expect_err("canonical identity remains admitted");
         assert!(
-            error.to_string().contains("canonical name from admission"),
+            error.to_string().contains("being made non-private"),
             "{error}"
         );
         writes.assert_async().await;

@@ -1220,20 +1220,12 @@ impl GitHubClient {
              yaml_content.push_str("\n");
          }
 
-         // Add teams (sorted)
+         // Add teams (sorted), preserving scalar-looking names and member logins.
          let mut teams = config.teams;
          teams.sort_by(|a, b| a.name.cmp(&b.name));
+         for team in &mut teams { team.members.sort(); }
          if !teams.is_empty() {
-             yaml_content.push_str("teams:\n");
-             for team in &teams {
-                 yaml_content.push_str(&format!("- name: {}\n", team.name));
-                 yaml_content.push_str("  members:\n");
-                 let mut members = team.members.clone();
-                 members.sort();
-                 for member in &members {
-                     yaml_content.push_str(&format!("  - {}\n", member));
-                 }
-             }
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("teams", &teams)]))?);
              yaml_content.push_str("\n");
          }
 
