@@ -556,6 +556,7 @@ impl GitHubClient {
         let read = async {
             let text = self.get(&url).await?.text().await?;
             let access: serde_json::Value = serde_json::from_str(&text)?;
+            actions::checked_actions_setting(repo_name, ACCESS_LEVEL, &serde_yaml::to_value(&access[ACCESS_LEVEL])?)?;
             access[ACCESS_LEVEL]
                 .as_str()
                 .map(String::from)
@@ -837,6 +838,7 @@ impl GitHubClient {
     /// Writes the settings `only` accepts that differ from `current`. Writes go out in URL order, so the repo's own
     /// PATCH (visibility included) comes before anything under it, such as the Actions access level.
     pub async fn update_repo_settings(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, dry_run: bool) -> AppResult<()> {
+        actions::validate_actions_settings(repo)?;
         let mut normalized_desired = repo.settings.clone();
         if let Some(patterns) = normalized_desired.get_mut("patterns_allowed") {
             *patterns = actions::checked_actions_setting(&repo.name, "patterns_allowed", patterns)?;

@@ -57,6 +57,17 @@ pub(super) fn validate_actions_settings(repo: &Repo) -> AppResult<()> {
             checked_actions_setting(&repo.name, key, value)?;
         }
     }
+    let selected_fields = ACTIONS_SETTING_FIELDS.iter().any(|(key, endpoint)| {
+        *endpoint == "/selected-actions" && repo.settings.contains_key(*key)
+    });
+    if selected_fields
+        && repo
+            .settings
+            .get("allowed_actions")
+            .is_some_and(|mode| mode.as_str() != Some("selected"))
+    {
+        return Err(AppError::Config(format!("Repo {}: selected-action settings require allowed_actions: selected when a target mode is declared", repo.name)));
+    }
     Ok(())
 }
 
@@ -187,6 +198,24 @@ pub(super) struct AdmissionRepo {
     visibility: Option<String>,
 }
 
+fn verified_inventory_identity<'a>(
+    inventory: &'a [AdmissionRepo],
+    name: &str,
+    id: u64,
+) -> AppResult<&'a AdmissionRepo> {
+    let by_id: Vec<_> = inventory.iter().filter(|repo| repo.id == id).collect();
+    let by_name: Vec<_> = inventory
+        .iter()
+        .filter(|repo| repo.name.eq_ignore_ascii_case(name))
+        .collect();
+    if id == 0 || by_id.len() != 1 || by_name.len() != 1 || by_name[0].id != id {
+        return Err(AppError::GitHubApi(format!(
+            "Repo {name}: conflicting or unverifiable inventory identity for ID {id}"
+        )));
+    }
+    Ok(by_id[0])
+}
+
 #[derive(Debug, Deserialize)]
 struct LiveGroup {
     id: u64,
@@ -286,6 +315,13 @@ impl GitHubClient {
         for (key, endpoint) in ACTIONS_SETTING_FIELDS {
             if repo.settings.contains_key(key) {
                 if key == ACCESS_LEVEL && public {
+                    if purpose == ActionsSettingsRead::BeforeApply
+                        && matches!(requested_visibility(repo)?, Some("private" | "internal"))
+                    {
+                        // Public access is undefined until the visibility PATCH.
+                        // Leave it unknown so the declared restriction is written afterward.
+                        continue;
+                    }
                     settings.insert(key.into(), serde_yaml::Value::String("none".into()));
                 } else {
                     endpoints.entry(endpoint).or_default().push(key);
@@ -320,18 +356,34 @@ impl GitHubClient {
                 ))
                 .await?;
             if endpoint.is_empty() && selecting {
-                let mode =
-                    serde_yaml::to_value(value.get("allowed_actions").ok_or_else(|| {
-                        AppError::GitHubApi(format!(
-                            "Repo {}: missing live allowed_actions mode",
-                            repo.name
-                        ))
-                    })?)?;
-                selected_mode = checked_actions_setting(&repo.name, "allowed_actions", &mode)?
+                if let Some(mode) = value.get("allowed_actions") {
+                    selected_mode = checked_actions_setting(
+                        &repo.name,
+                        "allowed_actions",
+                        &serde_yaml::to_value(mode)?,
+                    )?
                     .as_str()
-                    == Some("selected");
+                        == Some("selected");
+                } else if purpose != ActionsSettingsRead::BeforeApply
+                    || !repo.settings.contains_key("allowed_actions")
+                {
+                    return Err(AppError::GitHubApi(format!(
+                        "Repo {}: missing live allowed_actions mode",
+                        repo.name
+                    )));
+                }
             }
             for key in keys {
+                if value
+                    .as_object()
+                    .is_some_and(|object| !object.contains_key(key))
+                    && purpose == ActionsSettingsRead::BeforeApply
+                    && (key == "allowed_actions" || endpoint == "/selected-actions")
+                    && repo.settings.contains_key(key)
+                {
+                    // Optional in GitHub's response: an explicit target establishes it.
+                    continue;
+                }
                 let observed = serde_yaml::to_value(value.get(key).ok_or_else(|| {
                     AppError::GitHubApi(format!(
                         "Repo {}: unreadable Actions setting {key}",
@@ -477,11 +529,7 @@ impl GitHubClient {
                     let name = r["name"].as_str().ok_or_else(|| {
                         AppError::GitHubApi("Selected runner repository has no name".into())
                     })?;
-                    let by_id: Vec<_> = inventory.iter().filter(|repo| repo.id == id).collect();
-                    let by_name: Vec<_> = inventory.iter().filter(|repo| repo.name.eq_ignore_ascii_case(name)).collect();
-                    if by_id.len() != 1 || by_name.len() != 1 || by_name[0].id != id {
-                        return Err(AppError::GitHubApi(format!("Selected runner repository {name} ({id}) has conflicting or unverifiable inventory identity")));
-                    }
+                    verified_inventory_identity(inventory, name, id)?;
                     selected_ids.push(id);
                     Ok(name.to_string())
                 })
@@ -823,6 +871,7 @@ impl GitHubClient {
             let [live] = matches.as_slice() else {
                 return Err(AppError::Config(format!("Runner admission selects {name}, which is missing, inaccessible, or ambiguous in the live organization inventory")));
             };
+            verified_inventory_identity(inventory, name, live.id)?;
             let desired = configured
                 .and_then(|rows| rows.get(&live.id))
                 .map(|index| &config.repos[*index]);
@@ -5836,6 +5885,7 @@ mod review_regressions {
                 "pattern_drift",
                 "unreadable",
                 "malformed",
+                "omitted",
             ] {
                 let mut server = mockito::Server::new_async().await;
                 let _fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
@@ -5852,7 +5902,7 @@ mod review_regressions {
                     "reordered" => json!(["o/b@*", "o/a@*", "o/a@*"]),
                     _ => json!(["o/a@*", "o/b@*"]),
                 };
-                let _selected = get(&mut server, "/repos/o/r/actions/permissions/selected-actions", json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":patterns})).await;
+                let _selected = get(&mut server, "/repos/o/r/actions/permissions/selected-actions", if outcome == "omitted" {json!({})} else {json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":patterns})}).await;
                 let converged = matches!(outcome, "matching" | "reordered");
                 let puts = server
                     .mock("PUT", mockito::Matcher::Any)
@@ -5879,6 +5929,7 @@ mod review_regressions {
             "pattern_drift",
             "unreadable",
             "malformed",
+            "omitted",
         ] {
             let mut server = mockito::Server::new_async().await;
             let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
@@ -5893,7 +5944,7 @@ mod review_regressions {
                 "reordered" => json!(["o/b@*", "o/a@*", "o/a@*"]),
                 _ => json!(["o/a@*", "o/b@*"]),
             };
-            let _selected = get(&mut server, "/repos/o/r/actions/permissions/selected-actions", json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":patterns})).await;
+            let _selected = get(&mut server, "/repos/o/r/actions/permissions/selected-actions", if outcome == "omitted" {json!({})} else {json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":patterns})}).await;
             let saved = file("org: o\nrepos:\n- name: r\n  settings: {visibility: private, enabled: true, allowed_actions: selected, github_owned_allowed: false, verified_allowed: false, patterns_allowed: ['o/a@*', 'o/b@*'], access_level: none}\n  actions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\n");
             let path = saved.path().to_str().expect("path");
             client(&server)
@@ -5967,7 +6018,7 @@ mod review_regressions {
 
     #[tokio::test]
     async fn selected_mode_transition_does_not_require_a_premature_selected_actions_read() {
-        for held_mode in ["all", "local_only"] {
+        for held_mode in ["all", "local_only", "omitted"] {
             for permission in [
                 "default_workflow_permissions: write",
                 "can_approve_pull_request_reviews: true",
@@ -5988,7 +6039,11 @@ mod review_regressions {
                         let _permissions = get(
                             &mut server,
                             "/repos/o/r/actions/permissions",
-                            json!({"enabled":true,"allowed_actions":held_mode}),
+                            if held_mode == "omitted" {
+                                json!({"enabled":false})
+                            } else {
+                                json!({"enabled":true,"allowed_actions":held_mode})
+                            },
                         )
                         .await;
                         // GitHub requires selected mode before this endpoint exists.
@@ -6033,6 +6088,12 @@ mod review_regressions {
                                 .generate_config_and_write(path, false)
                                 .await
                                 .expect("export preserves transition");
+                        }
+                        if held_mode == "omitted" {
+                            client(&server).sync(path, true).await.expect(
+                                "preview can establish explicit mode from unknown prior state",
+                            );
+                            assert!(events.lock().expect("events").is_empty());
                         }
                         let result = client(&server).sync(path, false).await;
                         assert_eq!(
@@ -6498,6 +6559,258 @@ mod review_regressions {
             .await
             .expect("matching Enterprise sync");
         puts.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn desired_runner_selection_requires_positive_unique_id_and_name() {
+        for inventory in [
+            json!([{"id":7,"name":"r","private":true},{"id":7,"name":"other","private":false}]),
+            json!([{"id":7,"name":"r","private":true},{"id":7,"name":"other","private":true}]),
+            json!([{"id":0,"name":"r","private":true}]),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                inventory,
+            )
+            .await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"none"}),
+            )
+            .await;
+            let puts = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}}\n");
+            let path = saved.path().to_str().expect("path");
+            let config = Config::from_file_with_defaults(path, None).expect("config");
+            assert!(client(&server)
+                .plan_actions_policy(&config)
+                .await
+                .expect_err("desired ID cannot be ambiguous")
+                .to_string()
+                .contains("inventory identity"));
+            assert!(client(&server).diff_security_config(&config).await.is_err());
+            assert!(client(&server).sync(path, false).await.is_err());
+            puts.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn narrowing_public_visibility_applies_explicit_access_before_workflow_increase() {
+        for (restriction, patch_body) in [
+            ("visibility: private", json!({"visibility":"private"})),
+            ("private: true", json!({"private":true})),
+            ("visibility: internal", json!({"visibility":"internal"})),
+        ] {
+            for permission in [
+                "default_workflow_permissions: write",
+                "can_approve_pull_request_reviews: true",
+            ] {
+                for export in [false, true] {
+                    if export && restriction != "visibility: private" {
+                        continue;
+                    }
+                    for refusal in ["none", "visibility", "access"] {
+                        let mut server = mockito::Server::new_async().await;
+                        let fixture = export_fixture(&mut server, "r").await;
+                        fixture[0].remove_async().await;
+                        let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                        let _inventory = get(
+                            &mut server,
+                            "/orgs/o/repos?type=all&per_page=100",
+                            json!([{"id":7,"name":"r","private":false}]),
+                        )
+                        .await;
+                        let premature = server
+                            .mock("GET", "/repos/o/r/actions/permissions/access")
+                            .with_status(404)
+                            .expect(0)
+                            .create_async()
+                            .await;
+                        let events = Arc::new(Mutex::new(Vec::new()));
+                        let observed = Arc::clone(&events);
+                        let patch = server
+                            .mock("PATCH", "/repos/o/r")
+                            .match_body(mockito::Matcher::Json(patch_body.clone()))
+                            .with_status(if refusal == "visibility" { 403 } else { 204 })
+                            .with_body_from_request(move |_| {
+                                observed.lock().expect("events").push("visibility");
+                                Vec::new()
+                            })
+                            .expect(1)
+                            .create_async()
+                            .await;
+                        let observed = Arc::clone(&events);
+                        let access = server
+                            .mock("PUT", "/repos/o/r/actions/permissions/access")
+                            .match_body(mockito::Matcher::Json(json!({"access_level":"none"})))
+                            .with_status(if refusal == "access" { 403 } else { 204 })
+                            .with_body_from_request(move |_| {
+                                observed.lock().expect("events").push("access");
+                                Vec::new()
+                            })
+                            .expect(usize::from(refusal != "visibility"))
+                            .create_async()
+                            .await;
+                        let observed = Arc::clone(&events);
+                        let workflow = server
+                            .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                            .with_status(204)
+                            .with_body_from_request(move |_| {
+                                observed.lock().expect("events").push("workflow");
+                                Vec::new()
+                            })
+                            .expect(usize::from(refusal == "none"))
+                            .create_async()
+                            .await;
+                        let saved = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{{restriction}, access_level: none}}\n  actions: {{{permission}}}\n"));
+                        let path = saved.path().to_str().expect("path");
+                        if export {
+                            client(&server)
+                                .generate_config_and_write(path, false)
+                                .await
+                                .expect("retain narrowing and sharing restriction");
+                        }
+                        let result = client(&server).sync(path, false).await;
+                        assert_eq!(
+                            result.is_ok(),
+                            refusal == "none",
+                            "{restriction}, {permission}, export={export}, {refusal}: {result:?}"
+                        );
+                        assert_eq!(
+                            *events.lock().expect("events"),
+                            match refusal {
+                                "visibility" => vec!["visibility"],
+                                "access" => vec!["visibility", "access"],
+                                _ => vec!["visibility", "access", "workflow"],
+                            }
+                        );
+                        premature.assert_async().await;
+                        patch.assert_async().await;
+                        access.assert_async().await;
+                        workflow.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_live_access_never_poisons_an_actual_export() {
+        for invalid in [
+            json!("unsupported"),
+            json!(null),
+            json!(true),
+            json!(1),
+            json!([]),
+        ] {
+            for declared in [None, Some("none"), Some("organization")] {
+                let mut server = mockito::Server::new_async().await;
+                let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+                fixture[0].remove_async().await;
+                let _access = get(
+                    &mut server,
+                    "/repos/o/r/actions/permissions/access",
+                    json!({"access_level":invalid}),
+                )
+                .await;
+                let settings = declared
+                    .map(|level| format!("  settings: {{access_level: {level}}}\n"))
+                    .unwrap_or_default();
+                let saved = file(&format!(
+                    "org: o\nrepos:\n- name: r\n  visibility: private\n{settings}"
+                ));
+                let path = saved.path().to_str().expect("path");
+                client(&server)
+                    .generate_config_and_write(path, false)
+                    .await
+                    .expect("unread access keeps valid file intent");
+                let exported =
+                    Config::from_file_with_defaults(path, None).expect("load exported file");
+                check_access_levels(&exported).expect("output values remain valid input");
+                assert_eq!(
+                    exported.repos[0]
+                        .settings
+                        .get("access_level")
+                        .and_then(|v| v.as_str()),
+                    declared
+                );
+                assert!(client(&server)
+                    .diff(path)
+                    .await
+                    .expect("invalid live access remains unresolved"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_optional_selected_fields_are_unknown_until_explicit_apply() {
+        for export in [false, true] {
+            for refuse in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+                fixture[1].remove_async().await;
+                let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                let _inventory = get(
+                    &mut server,
+                    "/orgs/o/repos?type=all&per_page=100",
+                    json!([{"id":7,"name":"r","private":true}]),
+                )
+                .await;
+                let _root = get(
+                    &mut server,
+                    "/repos/o/r/actions/permissions",
+                    json!({"enabled":true,"allowed_actions":"selected"}),
+                )
+                .await;
+                let _observed = get(
+                    &mut server,
+                    "/repos/o/r/actions/permissions/selected-actions",
+                    json!({}),
+                )
+                .await;
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let observed = Arc::clone(&events);
+                let selected = server.mock("PUT", "/repos/o/r/actions/permissions/selected-actions").match_body(mockito::Matcher::Json(json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":[]}))).with_status(if refuse {403} else {204}).with_body_from_request(move |_| {observed.lock().expect("events").push("selected");Vec::new()}).expect(1).create_async().await;
+                let observed = Arc::clone(&events);
+                let workflow = server
+                    .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                    .with_status(204)
+                    .with_body_from_request(move |_| {
+                        observed.lock().expect("events").push("workflow");
+                        Vec::new()
+                    })
+                    .expect(usize::from(!refuse))
+                    .create_async()
+                    .await;
+                let saved = file("org: o\nrepos:\n- name: r\n  settings: {enabled: true, allowed_actions: selected, github_owned_allowed: false, verified_allowed: false, patterns_allowed: []}\n  actions: {default_workflow_permissions: write}\n");
+                let path = saved.path().to_str().expect("path");
+                if export {
+                    client(&server)
+                        .generate_config_and_write(path, false)
+                        .await
+                        .expect("retain explicit optional controls");
+                }
+                let result = client(&server).sync(path, false).await;
+                assert_eq!(result.is_ok(), !refuse, "export={export}: {result:?}");
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    if refuse {
+                        vec!["selected"]
+                    } else {
+                        vec!["selected", "workflow"]
+                    }
+                );
+                selected.assert_async().await;
+                workflow.assert_async().await;
+            }
+        }
     }
 
     #[tokio::test]
@@ -7393,6 +7706,9 @@ mod review_regressions {
                 "patterns_allowed: [true]",
                 "patterns_allowed: \"*\"",
                 "access_level: invalid",
+                "allowed_actions: all, github_owned_allowed: false",
+                "allowed_actions: local_only, verified_allowed: true",
+                "allowed_actions: all, patterns_allowed: []",
             ] {
                 let mut server = mockito::Server::new_async().await;
                 let reads = server
