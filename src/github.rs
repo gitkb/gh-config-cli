@@ -30,7 +30,7 @@ const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const ARCHIVED: &str = "archived";
 /// The repo setting that lets PRs merge themselves once their requirements are met.
 const ALLOW_AUTO_MERGE: &str = "allow_auto_merge";
-/// Who outside a private repo may use its Actions workflows: `none`, `user` or `organization`.
+/// Who outside a private repo may use its workflows: `none`, `user`, `organization` or Enterprise `enterprise`.
 const ACCESS_LEVEL: &str = "access_level";
 /// Actions controls whose declared intent must survive a retained permission increase.
 const ACTIONS_SETTING_FIELDS: [(&str, &str); 6] = [
@@ -851,9 +851,10 @@ impl GitHubClient {
             managed.settings.entry("enabled".into()).or_insert(serde_yaml::Value::Bool(false));
         }
         if actions::has_actions_settings(&managed) {
+            let privacy = actions::detail_visibility(&repo.name, current)?;
+            for (key, _) in ACTIONS_SETTING_FIELDS {authoritative.remove(key);}
             authoritative.extend(self.read_declared_actions_settings(&managed,
-                current.get("visibility").and_then(|v| v.as_str()) == Some("public")
-                    || current.get("private").and_then(|v| v.as_bool()) == Some(false)).await?);
+                privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply).await?);
         }
         let current = &authoritative;
 
@@ -1375,6 +1376,9 @@ impl GitHubClient {
         let team_ids = self.team_ids().await?;
         let repo_url = format!("{}/orgs/{}/repos?per_page=100", self.api_url, self.org);
         let repo_json: Vec<serde_json::Value> = self.get_all(&repo_url).await?;
+        let admission_inventory = if file.and_then(|file| file.actions.as_ref()).and_then(|actions| actions.self_hosted_runners.as_ref()).is_some() {
+            Some(repo_json.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<actions::AdmissionRepo>, _>>()?)
+        } else {None};
 
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
@@ -1560,7 +1564,7 @@ impl GitHubClient {
             // GitHub can't say which labels are the defaults: the file does. `diff` compares them repo by repo.
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
-        self.populate_actions_policy(&mut config, file, &mut unread).await?;
+        self.populate_actions_policy(&mut config, file, &mut unread, admission_inventory.as_deref()).await?;
         Ok((config, unread, unrecorded))
     }
 
@@ -1640,6 +1644,7 @@ impl GitHubClient {
             // The access level exists only on private repos. Read it only when the config names it, so it's written
             // only when it differs. A repo the settings make private now has none to read: it's written after the
             // visibility PATCH (URL order, see `update_repo_settings`).
+            actions::detail_visibility(&repo.name, &current)?;
             let now_public = current.get("visibility").and_then(|v| v.as_str()) == Some("public");
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
             if repo.settings.contains_key(ACCESS_LEVEL) && !now_public {
@@ -1758,7 +1763,7 @@ impl GitHubClient {
                     remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
                 }
                 if actions::has_actions_settings(local) {
-                    match self.read_declared_actions_settings(local, remote.visibility.as_deref() == Some("public")).await {
+                    match self.read_declared_actions_settings(local, remote.visibility.as_deref() == Some("public"), actions::ActionsSettingsRead::Verify).await {
                         Ok(settings) => remote.settings.extend(settings),
                         Err(error) => {
                             error!("Repo {}: cannot compare Actions settings: {}", local.name, error);

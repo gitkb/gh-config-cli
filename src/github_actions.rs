@@ -23,7 +23,10 @@ pub(super) fn checked_actions_setting(
     let valid = match key {
         "enabled" | "github_owned_allowed" | "verified_allowed" => value.as_bool().is_some(),
         "allowed_actions" => matches!(value.as_str(), Some("all" | "local_only" | "selected")),
-        "access_level" => matches!(value.as_str(), Some("none" | "user" | "organization")),
+        "access_level" => matches!(
+            value.as_str(),
+            Some("none" | "user" | "organization" | "enterprise")
+        ),
         "patterns_allowed" => {
             if let Some(mut patterns) = value.as_sequence().and_then(|values| {
                 values
@@ -61,6 +64,12 @@ pub(super) fn validate_actions_settings(repo: &Repo) -> AppResult<()> {
 pub(super) enum RepoPolicyStage {
     Ready,
     SettingsApplied,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ActionsSettingsRead {
+    Verify,
+    BeforeApply,
 }
 
 #[derive(Clone, Debug)]
@@ -168,7 +177,7 @@ pub(super) struct PolicyChange {
 }
 
 #[derive(Debug, Deserialize, Clone)]
-struct AdmissionRepo {
+pub(super) struct AdmissionRepo {
     id: u64,
     name: String,
     private: bool,
@@ -270,6 +279,7 @@ impl GitHubClient {
         &self,
         repo: &Repo,
         public: bool,
+        purpose: ActionsSettingsRead,
     ) -> AppResult<RepoSettings> {
         let mut endpoints = std::collections::BTreeMap::<&str, Vec<&str>>::new();
         let mut settings = RepoSettings::new();
@@ -282,13 +292,45 @@ impl GitHubClient {
                 }
             }
         }
+        // GitHub exposes selected-action settings only after selecting that mode.
+        // For an apply transition, unavailable fields stay unknown so the later
+        // settings stage writes them after the mode PUT has succeeded.
+        let selecting = endpoints.contains_key("/selected-actions");
+        if selecting {
+            endpoints.entry("").or_default();
+        }
+        let mut selected_mode = false;
         for (endpoint, keys) in endpoints {
+            if endpoint == "/selected-actions" && !selected_mode {
+                if purpose == ActionsSettingsRead::BeforeApply
+                    && repo
+                        .settings
+                        .get("allowed_actions")
+                        .and_then(|v| v.as_str())
+                        == Some("selected")
+                {
+                    continue;
+                }
+                return Err(AppError::GitHubApi(format!("Repo {}: selected-action settings are unreadable until allowed_actions is selected", repo.name)));
+            }
             let value = self
                 .actions_value(&format!(
                     "/repos/{}/{}/actions/permissions{endpoint}",
                     self.org, repo.name
                 ))
                 .await?;
+            if endpoint.is_empty() && selecting {
+                let mode =
+                    serde_yaml::to_value(value.get("allowed_actions").ok_or_else(|| {
+                        AppError::GitHubApi(format!(
+                            "Repo {}: missing live allowed_actions mode",
+                            repo.name
+                        ))
+                    })?)?;
+                selected_mode = checked_actions_setting(&repo.name, "allowed_actions", &mode)?
+                    .as_str()
+                    == Some("selected");
+            }
             for key in keys {
                 let observed = serde_yaml::to_value(value.get(key).ok_or_else(|| {
                     AppError::GitHubApi(format!(
@@ -392,11 +434,14 @@ impl GitHubClient {
         Ok(result)
     }
 
-    async fn runner_policy(&self) -> AppResult<SelfHostedRunners> {
-        Ok(self.runner_admission().await?.policy)
+    async fn runner_admission(&self) -> AppResult<AdmissionSnapshot> {
+        self.runner_admission_with_inventory(None).await
     }
 
-    async fn runner_admission(&self) -> AppResult<AdmissionSnapshot> {
+    async fn runner_admission_with_inventory(
+        &self,
+        supplied: Option<&[AdmissionRepo]>,
+    ) -> AppResult<AdmissionSnapshot> {
         let path = format!("/orgs/{}/actions/permissions/self-hosted-runners", self.org);
         let state = self.actions_value(&path).await?;
         let mode: RunnerAdmission = serde_json::from_value(state["enabled_repositories"].clone())?;
@@ -408,14 +453,20 @@ impl GitHubClient {
             // Validate identities before projecting the membership into names.
             // Held public selections must remain removable, so privacy is not
             // part of this identity-only verification.
-            let inventory: Vec<serde_json::Value> = if repos.is_empty() {
-                Vec::new()
+            let fetched;
+            let inventory = if let Some(inventory) = supplied {
+                inventory
             } else {
-                self.get_all(&format!(
-                    "{}/orgs/{}/repos?type=all&per_page=100",
-                    self.api_url, self.org
-                ))
-                .await?
+                fetched = if repos.is_empty() {
+                    Vec::new()
+                } else {
+                    self.get_all(&format!(
+                        "{}/orgs/{}/repos?type=all&per_page=100",
+                        self.api_url, self.org
+                    ))
+                    .await?
+                };
+                &fetched
             };
             repos
                 .into_iter()
@@ -426,9 +477,9 @@ impl GitHubClient {
                     let name = r["name"].as_str().ok_or_else(|| {
                         AppError::GitHubApi("Selected runner repository has no name".into())
                     })?;
-                    let by_id: Vec<_> = inventory.iter().filter(|repo| repo["id"].as_u64() == Some(id)).collect();
-                    let by_name: Vec<_> = inventory.iter().filter(|repo| repo["name"].as_str().is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))).collect();
-                    if by_id.len() != 1 || by_name.len() != 1 || by_name[0]["id"].as_u64() != Some(id) {
+                    let by_id: Vec<_> = inventory.iter().filter(|repo| repo.id == id).collect();
+                    let by_name: Vec<_> = inventory.iter().filter(|repo| repo.name.eq_ignore_ascii_case(name)).collect();
+                    if by_id.len() != 1 || by_name.len() != 1 || by_name[0].id != id {
                         return Err(AppError::GitHubApi(format!("Selected runner repository {name} ({id}) has conflicting or unverifiable inventory identity")));
                     }
                     selected_ids.push(id);
@@ -859,6 +910,7 @@ impl GitHubClient {
         } else {
             Vec::new()
         };
+        let mut admission_inventory = needs_inventory.then(|| inventory.clone());
         if config
             .actions
             .as_ref()
@@ -880,11 +932,18 @@ impl GitHubClient {
         }
         if let Some(policy) = desired_admission.filter(|p| !p.selected_repositories.is_empty()) {
             selected_ids = self
-                .validate_runner_selections(config, &inventory, Some(&configured), policy)
+                .validate_runner_selections(
+                    config,
+                    admission_inventory.as_deref().unwrap_or(&inventory),
+                    Some(&configured),
+                    policy,
+                )
                 .await?;
         }
+        selected_ids.sort_unstable();
         // Also protect visibility changes when this config does not manage runner admission.
         let mut publishes = Vec::new();
+        let mut publication_identities = Vec::new();
         let mut archived_publication_skips = std::collections::HashSet::new();
         for repo in &config.repos {
             let writes_public = written_public(repo)? == Some(true);
@@ -943,6 +1002,17 @@ impl GitHubClient {
                     {
                         continue;
                     }
+                    let id = state
+                        .get("id")
+                        .and_then(|value| value.as_u64())
+                        .filter(|id| *id > 0)
+                        .ok_or_else(|| {
+                            AppError::GitHubApi(format!(
+                                "Repo {}: publication metadata has no positive repository ID",
+                                repo.name
+                            ))
+                        })?;
+                    publication_identities.push((id, name.to_string()));
                     publishes.push(name.to_string());
                 }
                 Err(AppError::GitHubResponse {
@@ -965,8 +1035,38 @@ impl GitHubClient {
             }
         }
         if desired_admission.is_some() || !publishes.is_empty() {
-            let held = self.runner_policy().await?;
+            if !publication_identities.is_empty() && admission_inventory.is_none() {
+                admission_inventory = Some(
+                    self.get_all(&format!(
+                        "{}/orgs/{}/repos?type=all&per_page=100",
+                        self.api_url, self.org
+                    ))
+                    .await?,
+                );
+            }
+            if let Some(inventory) = admission_inventory.as_deref() {
+                for (id, name) in &publication_identities {
+                    let by_id: Vec<_> = inventory.iter().filter(|repo| repo.id == *id).collect();
+                    let by_name: Vec<_> = inventory
+                        .iter()
+                        .filter(|repo| repo.name.eq_ignore_ascii_case(name))
+                        .collect();
+                    if by_id.len() != 1 || by_name.len() != 1 || by_name[0].id != *id {
+                        return Err(AppError::GitHubApi(format!("Repo {name}: publication identity conflicts with the runner-admission inventory")));
+                    }
+                }
+            }
+            let held_snapshot = self
+                .runner_admission_with_inventory(admission_inventory.as_deref())
+                .await?;
+            let held = &held_snapshot.policy;
             if let Some(desired) = desired_admission {
+                if publication_identities
+                    .iter()
+                    .any(|(id, _)| selected_ids.contains(id))
+                {
+                    return Err(AppError::Config("Publication retains a repository ID in runner admission; remove it before changing visibility".into()));
+                }
                 for name in &publishes {
                     if desired
                         .selected_repositories
@@ -980,6 +1080,9 @@ impl GitHubClient {
             if desired_admission.is_none() {
                 for name in &publishes {
                     if held.enabled_repositories == RunnerAdmission::All
+                        || publication_identities
+                            .iter()
+                            .any(|(id, _)| held_snapshot.selected_ids.contains(id))
                         || held
                             .selected_repositories
                             .iter()
@@ -1012,7 +1115,9 @@ impl GitHubClient {
                     });
                 }
                 if desired.enabled_repositories == RunnerAdmission::Selected
-                    && (held.enabled_repositories != RunnerAdmission::Selected || held != desired)
+                    && (held.enabled_repositories != RunnerAdmission::Selected
+                        || held != &desired
+                        || held_snapshot.selected_ids != selected_ids)
                 {
                     selected_ids.sort();
                     plan.push(PolicyChange {
@@ -1158,10 +1263,19 @@ impl GitHubClient {
                 if is_archived && archived(&repo.settings, &repo.name)? != Some(false) {
                     continue;
                 }
+                let visibility = reconcile_visibility(
+                    &repo.name,
+                    (Some(known.private), known.visibility.as_deref()),
+                    detail_visibility(&repo.name, &current)?,
+                )?;
                 let mut canonical_repo = repo.clone();
                 canonical_repo.name = canonical.to_string();
                 let permissions = self
-                    .read_declared_actions_settings(&canonical_repo, !known.private)
+                    .read_declared_actions_settings(
+                        &canonical_repo,
+                        visibility.as_deref() == Some("public"),
+                        ActionsSettingsRead::Verify,
+                    )
                     .await?;
                 for (key, live) in permissions {
                     let desired = checked_actions_setting(&repo.name, &key, &repo.settings[&key])?;
@@ -1505,6 +1619,7 @@ impl GitHubClient {
         config: &mut Config,
         file: Option<&Config>,
         unread: &mut Vec<String>,
+        supplied_inventory: Option<&[AdmissionRepo]>,
     ) -> AppResult<()> {
         let Some(file) = file else {
             return Ok(());
@@ -1523,27 +1638,44 @@ impl GitHubClient {
                 }
                 if let Some(desired) = declared.self_hosted_runners.as_ref() {
                     actions.self_hosted_runners = match async {
-                        let policy = self.runner_policy().await?;
-                        if !policy.selected_repositories.is_empty()
-                            || !desired.selected_repositories.is_empty()
-                        {
-                            let inventory: Vec<AdmissionRepo> = self
+                        let fetched;
+                        let inventory = if let Some(inventory) = supplied_inventory {
+                            inventory
+                        } else {
+                            fetched = self
                                 .get_all(&format!(
                                     "{}/orgs/{}/repos?type=all&per_page=100",
                                     self.api_url, self.org
                                 ))
                                 .await?;
+                            &fetched
+                        };
+                        let held = self
+                            .runner_admission_with_inventory(Some(inventory))
+                            .await?;
+                        let policy = held.policy;
+                        if !policy.selected_repositories.is_empty()
+                            || !desired.selected_repositories.is_empty()
+                        {
                             let configured =
-                                self.configured_repository_ids(file, &inventory).await?;
+                                self.configured_repository_ids(file, inventory).await?;
                             self.validate_runner_selections(
                                 file,
-                                &inventory,
+                                inventory,
                                 Some(&configured),
                                 desired,
                             )
                             .await?;
-                            self.validate_runner_selections(file, &inventory, None, &policy)
+                            let mut held_ids = self
+                                .validate_runner_selections(file, inventory, None, &policy)
                                 .await?;
+                            held_ids.sort_unstable();
+                            if held_ids != held.selected_ids {
+                                return Err(AppError::GitHubApi(
+                                    "Runner membership IDs conflict with the operation inventory"
+                                        .into(),
+                                ));
+                            }
                         }
                         Ok::<_, AppError>(policy)
                     }
@@ -2422,7 +2554,7 @@ mod partial_repo_tests {
         let mut remote = config.clone();
         let mut unread = Vec::new();
         client
-            .populate_actions_policy(&mut remote, Some(&config), &mut unread)
+            .populate_actions_policy(&mut remote, Some(&config), &mut unread, None)
             .await
             .expect("populate");
         let fields = remote.repos[0].actions.as_ref().expect("settings");
@@ -4237,6 +4369,12 @@ mod review_regressions {
     #[tokio::test]
     async fn repeated_selected_repository_identity_between_pages_blocks_publication() {
         let mut server = mockito::Server::new_async().await;
+        let _admission_inventory = get(
+            &mut server,
+            "/orgs/o/repos?type=all&per_page=100",
+            json!([{"id":9,"name":"unsafe","private":true},{"id":7,"name":"first","private":true}]),
+        )
+        .await;
         let _repo = get(
             &mut server,
             "/repos/o/unsafe",
@@ -4286,6 +4424,12 @@ mod review_regressions {
     ) {
         for visibility in [Some("internal"), Some("private"), None, Some("public")] {
             let mut server = mockito::Server::new_async().await;
+            let _admission_inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([{"id":7,"name":"r","private":true}]),
+            )
+            .await;
             let mut metadata =
                 json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false});
             if let Some(visibility) = visibility {
@@ -4505,7 +4649,7 @@ mod review_regressions {
             Config::from_yaml_str("org: o\nrepos:\n- name: Repo\n", "test").expect("live");
         let mut unread = Vec::new();
         client(&server)
-            .populate_actions_policy(&mut remote, Some(&declared), &mut unread)
+            .populate_actions_policy(&mut remote, Some(&declared), &mut unread, None)
             .await
             .expect("live fields");
         assert_eq!(
@@ -4569,6 +4713,12 @@ mod review_regressions {
         for target in ["public", "internal"] {
             for visibility in [Some("private"), None, Some("unknown")] {
                 let mut server = mockito::Server::new_async().await;
+                let _admission_inventory = get(
+                    &mut server,
+                    "/orgs/o/repos?type=all&per_page=100",
+                    json!([{"id":7,"name":"r","private":true}]),
+                )
+                .await;
                 let mut metadata = json!({"id":7,"name":"r","full_name":"o/r","archived":false});
                 if let Some(visibility) = visibility {
                     metadata["visibility"] = json!(visibility);
@@ -4651,13 +4801,11 @@ mod review_regressions {
     async fn ordinary_diff_refuses_internal_or_unreadable_runner_selections() {
         for visibility in [Some("private"), Some("internal"), None] {
             let mut server = mockito::Server::new_async().await;
-            let _fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
-            let _inventory = server
+            let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            let extra_inventory = server
                 .mock("GET", "/orgs/o/repos?type=all&per_page=100")
-                .with_status(if visibility.is_some() { 200 } else { 403 })
-                .with_body(
-                    json!([{"id":7,"name":"r","private":true,"visibility":visibility}]).to_string(),
-                )
+                .with_status(403)
+                .expect(0)
                 .create_async()
                 .await;
             let _runners = get(
@@ -4672,16 +4820,26 @@ mod review_regressions {
                 json!({"total_count":1,"repositories":[{"id":7,"name":"r"}]}),
             )
             .await;
-            let saved = file("org: o\nactions:\n  default_workflow_permissions: read\n  can_approve_pull_request_reviews: false\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\n");
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}}\n");
             let path = saved.path().to_str().expect("path");
             client(&server)
                 .generate_config_and_write(path, false)
                 .await
                 .expect("baseline export");
-            assert_eq!(
-                client(&server).diff(path).await.expect("ordinary diff"),
-                visibility != Some("private")
-            );
+            fixture[3].remove_async().await;
+            let _shared = server.mock("GET", "/orgs/o/repos?per_page=100").with_status(if visibility.is_some() {200} else {403}).with_body(json!([{"id":7,"name":"r","private":true,"visibility":visibility,"archived":false}]).to_string()).create_async().await;
+            fixture[5].remove_async().await;
+            let _detail = get(&mut server, "/repos/o/r", json!({"id":7,"name":"r","private":true,"visibility":visibility.unwrap_or("private")})).await;
+            let result = client(&server).diff(path).await;
+            if visibility.is_none() {
+                assert!(result.is_err(), "unread shared inventory cannot match");
+            } else {
+                assert_eq!(
+                    result.expect("ordinary comparison"),
+                    visibility != Some("private")
+                );
+            }
+            extra_inventory.assert_async().await;
         }
     }
 
@@ -4718,7 +4876,7 @@ mod review_regressions {
         let mut remote = declared.clone();
         let mut unread = Vec::new();
         client(&server)
-            .populate_actions_policy(&mut remote, Some(&declared), &mut unread)
+            .populate_actions_policy(&mut remote, Some(&declared), &mut unread, None)
             .await
             .expect("ordinary read");
         assert!(unread
@@ -4771,7 +4929,7 @@ mod review_regressions {
         let mut remote = declared.clone();
         let mut unread = Vec::new();
         client(&server)
-            .populate_actions_policy(&mut remote, Some(&declared), &mut unread)
+            .populate_actions_policy(&mut remote, Some(&declared), &mut unread, None)
             .await
             .expect("ordinary read");
         assert!(
@@ -5808,50 +5966,192 @@ mod review_regressions {
     }
 
     #[tokio::test]
-    async fn mismatching_inventory_and_detail_never_precede_a_permission_increase() {
-        for org in [false, true] {
+    async fn selected_mode_transition_does_not_require_a_premature_selected_actions_read() {
+        for held_mode in ["all", "local_only"] {
             for permission in [
                 "default_workflow_permissions: write",
                 "can_approve_pull_request_reviews: true",
             ] {
-                let mut server = mockito::Server::new_async().await;
-                let _inventory = get(
+                for export in [false, true] {
+                    for refusal in ["none", "mode", "selection"] {
+                        let mut server = mockito::Server::new_async().await;
+                        let fixture =
+                            export_fixture_visibility(&mut server, "r", false, "private").await;
+                        fixture[1].remove_async().await;
+                        let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                        let _inventory = get(
+                            &mut server,
+                            "/orgs/o/repos?type=all&per_page=100",
+                            json!([{"id":7,"name":"r","private":true}]),
+                        )
+                        .await;
+                        let _permissions = get(
+                            &mut server,
+                            "/repos/o/r/actions/permissions",
+                            json!({"enabled":true,"allowed_actions":held_mode}),
+                        )
+                        .await;
+                        // GitHub requires selected mode before this endpoint exists.
+                        let premature = server
+                            .mock("GET", "/repos/o/r/actions/permissions/selected-actions")
+                            .with_status(403)
+                            .expect(0)
+                            .create_async()
+                            .await;
+                        let events = Arc::new(Mutex::new(Vec::new()));
+                        let observed = Arc::clone(&events);
+                        let mode = server
+                            .mock("PUT", "/repos/o/r/actions/permissions")
+                            .match_body(mockito::Matcher::Json(
+                                json!({"enabled":true,"allowed_actions":"selected"}),
+                            ))
+                            .with_status(if refusal == "mode" { 403 } else { 204 })
+                            .with_body_from_request(move |_| {
+                                observed.lock().expect("events").push("mode");
+                                Vec::new()
+                            })
+                            .expect(1)
+                            .create_async()
+                            .await;
+                        let observed = Arc::clone(&events);
+                        let selection = server.mock("PUT", "/repos/o/r/actions/permissions/selected-actions").match_body(mockito::Matcher::Json(json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":["o/trusted@*"]}))).with_status(if refusal == "selection" {403} else {204}).with_body_from_request(move |_| {observed.lock().expect("events").push("selection");Vec::new()}).expect(usize::from(refusal != "mode")).create_async().await;
+                        let observed = Arc::clone(&events);
+                        let workflow = server
+                            .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                            .with_status(204)
+                            .with_body_from_request(move |_| {
+                                observed.lock().expect("events").push("workflow");
+                                Vec::new()
+                            })
+                            .expect(usize::from(refusal == "none"))
+                            .create_async()
+                            .await;
+                        let saved = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{enabled: true, allowed_actions: selected, github_owned_allowed: false, verified_allowed: false, patterns_allowed: ['o/trusted@*']}}\n  actions: {{{permission}}}\n"));
+                        let path = saved.path().to_str().expect("path");
+                        if export {
+                            client(&server)
+                                .generate_config_and_write(path, false)
+                                .await
+                                .expect("export preserves transition");
+                        }
+                        let result = client(&server).sync(path, false).await;
+                        assert_eq!(
+                            result.is_ok(),
+                            refusal == "none",
+                            "{held_mode}, {permission}, export={export}, {refusal}: {result:?}"
+                        );
+                        assert_eq!(
+                            *events.lock().expect("events"),
+                            match refusal {
+                                "mode" => vec!["mode"],
+                                "selection" => vec!["mode", "selection"],
+                                _ => vec!["mode", "selection", "workflow"],
+                            }
+                        );
+                        premature.assert_async().await;
+                        mode.assert_async().await;
+                        selection.assert_async().await;
+                        workflow.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn organization_access_prerequisite_reconciles_inventory_and_detail_privacy() {
+        for permission in [
+            "default_workflow_permissions: write, can_approve_pull_request_reviews: false",
+            "default_workflow_permissions: read, can_approve_pull_request_reviews: true",
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([{"id":7,"name":"r","private":false}]),
+            )
+            .await;
+            let _detail = get(
+                &mut server,
+                "/repos/o/r",
+                json!({"id":7,"name":"r","private":true}),
+            )
+            .await;
+            let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let access = server
+                .mock("GET", "/repos/o/r/actions/permissions/access")
+                .with_body(r#"{"access_level":"user"}"#)
+                .expect(0)
+                .create_async()
+                .await;
+            let puts = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file(&format!("org: o\nactions: {{{permission}}}\nrepos:\n- name: r\n  settings: {{access_level: none}}\n"));
+            assert!(client(&server)
+                .sync(saved.path().to_str().expect("path"), false)
+                .await
+                .expect_err("public inventory cannot hide private workflow sharing")
+                .to_string()
+                .contains("conflicting inventory and detail visibility"));
+            access.assert_async().await;
+            puts.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatching_inventory_and_detail_never_precede_a_permission_increase() {
+        for (private, visibility, valid_public) in [
+            (false, "public", true),
+            (false, "private", false),
+            (true, "public", false),
+        ] {
+            for org in [false, true] {
+                for permission in [
+                    "default_workflow_permissions: write",
+                    "can_approve_pull_request_reviews: true",
+                ] {
+                    let mut server = mockito::Server::new_async().await;
+                    let _inventory = get(
                     &mut server,
                     "/orgs/o/repos?type=all&per_page=100",
                     json!([{"id":7,"name":"r","private":true},{"id":8,"name":"s","private":true}]),
                 )
                 .await;
-                let _detail = get(
-                    &mut server,
-                    "/repos/o/r",
-                    json!({"id":7,"name":"r","private":false}),
-                )
-                .await;
-                let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":if org {"read"} else {"write"},"can_approve_pull_request_reviews":!org})).await;
-                let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
-                let puts = server
-                    .mock("PUT", mockito::Matcher::Any)
-                    .expect(0)
-                    .create_async()
+                    let _detail = get(
+                        &mut server,
+                        "/repos/o/r",
+                        json!({"id":7,"name":"r","private":private,"visibility":visibility}),
+                    )
                     .await;
-                let patch = server
-                    .mock("PATCH", "/repos/o/r")
-                    .with_status(403)
-                    .expect(usize::from(!org))
-                    .create_async()
-                    .await;
-                let (organization, repository) = if org {
-                    (format!("actions: {{default_workflow_permissions: {}, can_approve_pull_request_reviews: {}}}\n", if permission.starts_with("default") {"write"} else {"read"}, !permission.starts_with("default")), String::new())
-                } else {
-                    (String::new(), format!("  actions: {{{permission}}}\n"))
-                };
-                let saved = file(&format!("org: o\n{organization}repos:\n- name: r\n  settings: {{visibility: private}}\n{repository}- name: s\n"));
-                assert!(client(&server)
-                    .sync(saved.path().to_str().expect("path"), false)
-                    .await
-                    .is_err());
-                puts.assert_async().await;
-                patch.assert_async().await;
+                    let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":if org {"read"} else {"write"},"can_approve_pull_request_reviews":!org})).await;
+                    let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                    let puts = server
+                        .mock("PUT", mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let patch = server
+                        .mock("PATCH", "/repos/o/r")
+                        .with_status(403)
+                        .expect(usize::from(!org && valid_public))
+                        .create_async()
+                        .await;
+                    let (organization, repository) = if org {
+                        (format!("actions: {{default_workflow_permissions: {}, can_approve_pull_request_reviews: {}}}\n", if permission.starts_with("default") {"write"} else {"read"}, !permission.starts_with("default")), String::new())
+                    } else {
+                        (String::new(), format!("  actions: {{{permission}}}\n"))
+                    };
+                    let saved = file(&format!("org: o\n{organization}repos:\n- name: r\n  settings: {{visibility: private}}\n{repository}- name: s\n"));
+                    assert!(client(&server)
+                        .sync(saved.path().to_str().expect("path"), false)
+                        .await
+                        .is_err());
+                    puts.assert_async().await;
+                    patch.assert_async().await;
+                }
             }
         }
     }
@@ -5886,7 +6186,9 @@ mod review_regressions {
             ),
         ] {
             let mut server = mockito::Server::new_async().await;
-            let _fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            fixture[3].remove_async().await;
+            let _shared = get(&mut server, "/orgs/o/repos?per_page=100", inventory.clone()).await;
             let _inventory = get(
                 &mut server,
                 "/orgs/o/repos?type=all&per_page=100",
@@ -5927,13 +6229,12 @@ mod review_regressions {
                 valid
             );
             assert_eq!(client(&server).sync(path, false).await.is_ok(), valid);
-            assert_eq!(
-                client(&server)
-                    .diff(path)
-                    .await
-                    .expect("unread identities remain ordinary drift"),
-                !valid
-            );
+            let ordinary = client(&server).diff(path).await;
+            if valid {
+                assert!(!ordinary.expect("valid identity matches"));
+            } else {
+                assert!(ordinary.unwrap_or(true), "unverified identity cannot match");
+            }
             puts.assert_async().await;
             patches.assert_async().await;
         }
@@ -5984,6 +6285,219 @@ mod review_regressions {
             .await
             .expect("remove unsafe held admission");
         remove.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn admission_operations_do_not_mix_replacement_inventory_snapshots() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for operation in ["plan", "security", "sync", "ordinary"] {
+            let mut server = mockito::Server::new_async().await;
+            let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+            fixture[3].remove_async().await;
+            let root_reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&root_reads);
+            let _root = server.mock("GET", "/orgs/o/repos?per_page=100").with_body_from_request(move |_| {counter.fetch_add(1, Ordering::SeqCst);json!([{"id":7,"name":"r","private":true,"visibility":"private","archived":false}]).to_string().into_bytes()}).create_async().await;
+            let security_reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&security_reads);
+            let _inventory = server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body_from_request(move |_| {
+                let number = counter.fetch_add(1, Ordering::SeqCst);
+                json!([{"id":if operation == "ordinary" || number > 0 {8} else {7},"name":"r","private":true,"visibility":"private","archived":false}]).to_string().into_bytes()
+            }).create_async().await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"selected"}),
+            )
+            .await;
+            let _selected = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+                json!({"total_count":1,"repositories":[{"id":8,"name":"r"}]}),
+            )
+            .await;
+            let puts = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}}\nrepos:\n- name: r\n  visibility: private\n");
+            let path = saved.path().to_str().expect("path");
+            let config = Config::from_file_with_defaults(path, None).expect("config");
+            match operation {
+                "plan" => assert!(client(&server).plan_actions_policy(&config).await.is_err()),
+                "security" => assert!(client(&server).diff_security_config(&config).await.is_err()),
+                "sync" => assert!(client(&server).sync(path, false).await.is_err()),
+                _ => assert!(client(&server)
+                    .diff(path)
+                    .await
+                    .expect("unresolved membership cannot match")),
+            }
+            assert_eq!(
+                security_reads.load(Ordering::SeqCst),
+                usize::from(operation != "ordinary"),
+                "one runner inventory in {operation}"
+            );
+            assert_eq!(
+                root_reads.load(Ordering::SeqCst),
+                usize::from(operation == "ordinary"),
+                "ordinary diff reuses its initial authenticated inventory"
+            );
+            puts.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_only_guard_binds_detail_id_and_name_to_its_admission_snapshot() {
+        for (id, name) in [(7, "other"), (8, "r")] {
+            let mut server = mockito::Server::new_async().await;
+            let _detail = get(
+                &mut server,
+                "/repos/o/r",
+                json!({"id":7,"name":"r","private":true}),
+            )
+            .await;
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([{"id":id,"name":name,"private":true}]),
+            )
+            .await;
+            let mode = server
+                .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                .with_body(r#"{"enabled_repositories":"selected"}"#)
+                .expect(0)
+                .create_async()
+                .await;
+            let patch = server
+                .mock("PATCH", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file("org: o\nrepos:\n- name: r\n  settings: {visibility: public}\n");
+            assert!(client(&server)
+                .sync(saved.path().to_str().expect("path"), false)
+                .await
+                .expect_err("publication identity must share the inventory")
+                .to_string()
+                .contains("publication identity conflicts"));
+            mode.assert_async().await;
+            patch.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn enterprise_workflow_access_can_be_declared_or_revoked_after_export() {
+        for held in ["none", "enterprise"] {
+            for desired in ["none", "enterprise"] {
+                for export in [false, true] {
+                    let mut server = mockito::Server::new_async().await;
+                    let fixture =
+                        export_fixture_visibility(&mut server, "r", false, "private").await;
+                    fixture[0].remove_async().await;
+                    fixture[1].remove_async().await;
+                    let _access = get(
+                        &mut server,
+                        "/repos/o/r/actions/permissions/access",
+                        json!({"access_level":held}),
+                    )
+                    .await;
+                    let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                    let _inventory = get(
+                        &mut server,
+                        "/orgs/o/repos?type=all&per_page=100",
+                        json!([{"id":7,"name":"r","private":true}]),
+                    )
+                    .await;
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let observed = Arc::clone(&events);
+                    let access = server
+                        .mock("PUT", "/repos/o/r/actions/permissions/access")
+                        .match_body(mockito::Matcher::Json(json!({"access_level":desired})))
+                        .with_status(204)
+                        .with_body_from_request(move |_| {
+                            observed.lock().expect("events").push("access");
+                            Vec::new()
+                        })
+                        .expect(usize::from(held != desired))
+                        .create_async()
+                        .await;
+                    let observed = Arc::clone(&events);
+                    let workflow = server
+                        .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                        .with_status(204)
+                        .with_body_from_request(move |_| {
+                            observed.lock().expect("events").push("workflow");
+                            Vec::new()
+                        })
+                        .expect(1)
+                        .create_async()
+                        .await;
+                    let saved = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{access_level: {desired}}}\n  actions: {{default_workflow_permissions: write}}\n"));
+                    let path = saved.path().to_str().expect("path");
+                    if export {
+                        client(&server)
+                            .generate_config_and_write(path, false)
+                            .await
+                            .expect("valid Enterprise access export");
+                    }
+                    client(&server)
+                        .sync(path, false)
+                        .await
+                        .expect("apply or retain valid Enterprise setting");
+                    assert_eq!(
+                        *events.lock().expect("events"),
+                        if held == desired {
+                            vec!["workflow"]
+                        } else {
+                            vec!["access", "workflow"]
+                        }
+                    );
+                    access.assert_async().await;
+                    workflow.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_enterprise_access_remains_valid_for_matching_diff_and_sync() {
+        let mut server = mockito::Server::new_async().await;
+        let fixture = export_fixture_visibility(&mut server, "r", false, "private").await;
+        fixture[0].remove_async().await;
+        let _access = get(
+            &mut server,
+            "/repos/o/r/actions/permissions/access",
+            json!({"access_level":"enterprise"}),
+        )
+        .await;
+        let puts = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let saved = file("org: o\nrepos:\n- name: r\n  visibility: private\n");
+        let path = saved.path().to_str().expect("path");
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("import Enterprise value");
+        assert_eq!(
+            Config::from_file_with_defaults(path, None)
+                .expect("reload")
+                .repos[0]
+                .settings["access_level"]
+                .as_str(),
+            Some("enterprise")
+        );
+        assert!(!client(&server)
+            .diff(path)
+            .await
+            .expect("matching Enterprise diff"));
+        client(&server)
+            .sync(path, false)
+            .await
+            .expect("matching Enterprise sync");
+        puts.assert_async().await;
     }
 
     #[tokio::test]
@@ -7009,7 +7523,7 @@ mod review_regressions {
             let mut remote = declared.clone();
             let mut unread = Vec::new();
             client(&server)
-                .populate_actions_policy(&mut remote, Some(&declared), &mut unread)
+                .populate_actions_policy(&mut remote, Some(&declared), &mut unread, None)
                 .await
                 .expect("ordinary policy read");
             assert_eq!(unread.is_empty(), valid);
