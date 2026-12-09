@@ -278,13 +278,29 @@ fn check_access_level(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<
 }
 
 /// What the config alone decides, for every repo before anything reads or writes GitHub (dry runs included):
-/// visibility settings that contradict each other, and an access level on a repo its settings make public.
+/// visibility settings that contradict each other, Boolean Actions enablement, and an access level on a repo its settings make public.
 /// Cases that turn on GitHub's current visibility are refused when `sync` reaches the repo, before its first write.
 fn check_access_levels(config: &Config) -> AppResult<()> {
-    config.repos.iter().try_for_each(|repo| match written_public(repo)? {
-        Some(true) if grants_access(repo) => check_access_level(repo, None),
-        _ => Ok(()),
+    config.repos.iter().try_for_each(|repo| {
+        actions_disabled(repo)?;
+        match written_public(repo)? {
+            Some(true) if grants_access(repo) => check_access_level(repo, None),
+            _ => Ok(()),
+        }
     })
+}
+
+/// Explicit Actions disablement can be a prerequisite for broader workflow defaults.
+fn actions_disabled(repo: &Repo) -> AppResult<bool> {
+    repo.settings
+        .get("enabled")
+        .map(|value| {
+            value.as_bool().map(|enabled| !enabled).ok_or_else(|| {
+                AppError::Config(format!("Repo {}: `settings.enabled` must be true or false, got {value:?}", repo.name))
+            })
+        })
+        .transpose()
+        .map(|disabled| disabled.unwrap_or(false))
 }
 
 /// Rejects a config whose `archived` values aren't booleans, before anything reads or writes GitHub.
