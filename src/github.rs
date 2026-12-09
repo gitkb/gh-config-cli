@@ -32,6 +32,14 @@ const ARCHIVED: &str = "archived";
 const ALLOW_AUTO_MERGE: &str = "allow_auto_merge";
 /// Who outside a private repo may use its Actions workflows: `none`, `user` or `organization`.
 const ACCESS_LEVEL: &str = "access_level";
+/// Actions controls whose declared intent must survive a retained permission increase.
+const ACTIONS_SETTING_FIELDS: [(&str, &str); 6] = [
+    ("enabled", ""), ("allowed_actions", ""),
+    ("github_owned_allowed", "/selected-actions"),
+    ("verified_allowed", "/selected-actions"),
+    ("patterns_allowed", "/selected-actions"),
+    (ACCESS_LEVEL, "/access"),
+];
 /// The repo ruleset `required_checks` is kept in. gh-config owns every rule in it.
 const REQUIRE_CI: &str = "Require CI";
 const REQUIRED_STATUS_CHECKS: &str = "required_status_checks";
@@ -283,6 +291,7 @@ fn check_access_level(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<
 fn check_access_levels(config: &Config) -> AppResult<()> {
     config.repos.iter().try_for_each(|repo| {
         actions_disabled(repo)?;
+        actions::validate_actions_settings(repo)?;
         match written_public(repo)? {
             Some(true) if grants_access(repo) => check_access_level(repo, None),
             _ => Ok(()),
@@ -828,8 +837,25 @@ impl GitHubClient {
     /// Writes the settings `only` accepts that differ from `current`. Writes go out in URL order, so the repo's own
     /// PATCH (visibility included) comes before anything under it, such as the Actions access level.
     pub async fn update_repo_settings(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, dry_run: bool) -> AppResult<()> {
-        let desired = &repo.settings;
+        let mut normalized_desired = repo.settings.clone();
+        if let Some(patterns) = normalized_desired.get_mut("patterns_allowed") {
+            *patterns = actions::checked_actions_setting(&repo.name, "patterns_allowed", patterns)?;
+        }
+        let desired = &normalized_desired;
         let mapping = crate::api_mapping::repo_settings();
+        let mut authoritative = current.clone();
+        let mut managed = repo.clone();
+        managed.settings.retain(|key, _| only(key));
+        if managed.settings.contains_key("allowed_actions") {
+            // GitHub requires enabled in this endpoint's PUT even if only the mode changes.
+            managed.settings.entry("enabled".into()).or_insert(serde_yaml::Value::Bool(false));
+        }
+        if actions::has_actions_settings(&managed) {
+            authoritative.extend(self.read_declared_actions_settings(&managed,
+                current.get("visibility").and_then(|v| v.as_str()) == Some("public")
+                    || current.get("private").and_then(|v| v.as_bool()) == Some(false)).await?);
+        }
+        let current = &authoritative;
 
         // --- Optimization suggestion (Apply after fixing URL): ---
         // Instead of sending one PATCH per setting, collect all PATCHes for the same endpoint.
@@ -877,6 +903,23 @@ impl GitHubClient {
         }
 
 
+        // A changed endpoint retains every explicitly managed sibling field,
+        // even when that sibling already matched its observed value.
+        for (key, endpoint) in ACTIONS_SETTING_FIELDS {
+            if let Some(value) = desired.get(key).filter(|_| only(key)) {
+                let url = format!("{}/repos/{}/{}/actions/permissions{endpoint}", self.api_url, self.org, repo.name);
+                if let Some((_, body)) = pending_updates.get_mut(&url) {
+                    body.entry(key.to_string()).or_insert(serde_json::to_value(value)?);
+                }
+            }
+        }
+        let permissions_url = format!("{}/repos/{}/{}/actions/permissions", self.api_url, self.org, repo.name);
+        if let Some((_, body)) = pending_updates.get_mut(&permissions_url) {
+            if !body.contains_key("enabled") {
+                let enabled = current.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| AppError::GitHubApi(format!("Repo {}: cannot preserve current Actions enablement", repo.name)))?;
+                body.insert("enabled".into(), json!(enabled));
+            }
+        }
         // --- Apply Grouped Updates ---
         for (full_url, (method, body_map)) in pending_updates {
              if body_map.is_empty() { continue; } // Skip if no changes ended up for this group
@@ -1714,18 +1757,16 @@ impl GitHubClient {
                     remote.settings.remove("private");
                     remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
                 }
-                if local.settings.contains_key("enabled") {
-                    let live = self.get(&format!("{}/repos/{}/{}/actions/permissions", self.api_url, self.org, local.name)).await;
-                    let enabled = async {
-                        let value: serde_json::Value = serde_json::from_str(&live?.text().await?)?;
-                        value.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| AppError::GitHubApi(format!("Repo {}: unreadable Actions enablement", local.name)))
-                    }.await;
-                    match enabled {
-                        Ok(enabled) => { remote.settings.insert("enabled".into(), serde_yaml::Value::Bool(enabled)); },
+                if actions::has_actions_settings(local) {
+                    match self.read_declared_actions_settings(local, remote.visibility.as_deref() == Some("public")).await {
+                        Ok(settings) => remote.settings.extend(settings),
                         Err(error) => {
-                            error!("Repo {}: cannot compare Actions enablement: {}", local.name, error);
-                            unread.push(format!("{} (Actions enablement)", local.name));
+                            error!("Repo {}: cannot compare Actions settings: {}", local.name, error);
+                            unread.push(format!("{} (Actions settings)", local.name));
                         }
+                    }
+                    if let Some(value) = local.settings.get_mut("patterns_allowed") {
+                        *value = actions::checked_actions_setting(&local.name, "patterns_allowed", value)?;
                     }
                 }
             }
