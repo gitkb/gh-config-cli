@@ -471,7 +471,7 @@ impl GitHubClient {
                 return Err(AppError::GitHubApi("Public inventory exceeds the bounded page limit".into()));
             }
             let response = if authenticated { self.get(&url).await? } else { self.client.public_get(&url).await? };
-            next = match next_page(response.headers()) {
+            next = match next_page(response.headers())? {
                 None => None,
                 Some(target) => {
                     // A relative target (RFC 8288) resolves against this page's URL.
@@ -1806,16 +1806,156 @@ fn webhook_change(org: &str, repo: &str, existing: Option<&WebhookResponse>, web
     })
 }
 
-/// The `rel="next"` URL of GitHub's `Link` header, if there is a next page.
-fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
-    link.split(',').find_map(|part| {
-        let (url, params) = part.split_once(';')?;
-        params
-            .split(';')
-            .any(|p| p.trim() == r#"rel="next""#)
-            .then(|| url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
-    })
+/// Split Link list/parameter syntax without splitting quoted text or URI references.
+fn link_parts(value: &str, separator: char) -> AppResult<Vec<&str>> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut angle, mut escaped) = (0, false, false, false);
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' if !angle => quoted = !quoted,
+            '<' if !quoted => {
+                if angle {
+                    return Err(AppError::GitHubApi(
+                        "Invalid Link pagination metadata".into(),
+                    ));
+                }
+                angle = true;
+            }
+            '>' if !quoted => {
+                if !angle {
+                    return Err(AppError::GitHubApi(
+                        "Invalid Link pagination metadata".into(),
+                    ));
+                }
+                angle = false;
+            }
+            '\r' | '\n' => {
+                return Err(AppError::GitHubApi(
+                    "Invalid Link pagination metadata".into(),
+                ))
+            }
+            character if character == separator && !quoted && !angle => {
+                parts.push(&value[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if quoted || angle || escaped {
+        return Err(AppError::GitHubApi(
+            "Invalid Link pagination metadata".into(),
+        ));
+    }
+    parts.push(&value[start..]);
+    Ok(parts)
+}
+
+fn link_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn link_parameter_value(value: &str) -> AppResult<String> {
+    let invalid = || AppError::GitHubApi("Invalid Link pagination metadata".into());
+    if let Some(inner) = value.strip_prefix('"') {
+        let inner = inner.strip_suffix('"').ok_or_else(invalid)?;
+        let mut decoded = String::new();
+        let mut characters = inner.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' => decoded.push(characters.next().ok_or_else(invalid)?),
+                '"' | '\r' | '\n' => return Err(invalid()),
+                character => decoded.push(character),
+            }
+        }
+        Ok(decoded)
+    } else if link_token(value) {
+        Ok(value.to_string())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Read every Link field; an unverifiable continuation must never mean completion.
+fn next_page(headers: &reqwest::header::HeaderMap) -> AppResult<Option<String>> {
+    let invalid = || AppError::GitHubApi("Invalid Link pagination metadata".into());
+    let mut next: Option<String> = None;
+    for field in headers.get_all(reqwest::header::LINK).iter() {
+        for entry in link_parts(field.to_str().map_err(|_| invalid())?, ',')? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (target, parameters) = entry
+                .strip_prefix('<')
+                .and_then(|s| s.split_once('>'))
+                .ok_or_else(invalid)?;
+            if target.is_empty() || target.contains(['<', '"']) {
+                return Err(invalid());
+            }
+            let parameters = parameters.trim();
+            if !parameters.is_empty() && !parameters.starts_with(';') {
+                return Err(invalid());
+            }
+            let mut relation = None;
+            let mut anchored = false;
+            for parameter in link_parts(parameters.strip_prefix(';').unwrap_or(""), ';')? {
+                let parameter = parameter.trim();
+                if parameter.is_empty() {
+                    if parameters.is_empty() {
+                        continue;
+                    }
+                    return Err(invalid());
+                }
+                let (name, value) = parameter
+                    .split_once('=')
+                    .map_or((parameter, None), |(name, value)| {
+                        (name.trim(), Some(value.trim()))
+                    });
+                if !link_token(name) {
+                    return Err(invalid());
+                }
+                let value = value.map(link_parameter_value).transpose()?;
+                if name.eq_ignore_ascii_case("rel") {
+                    if relation.is_some() {
+                        return Err(invalid());
+                    }
+                    let value = value.ok_or_else(invalid)?;
+                    if value.trim().is_empty() {
+                        return Err(invalid());
+                    }
+                    relation = Some(value);
+                }
+                if name.eq_ignore_ascii_case("anchor") {
+                    anchored = true;
+                }
+            }
+            if relation.as_deref().is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|rel| rel.eq_ignore_ascii_case("next"))
+            }) {
+                if anchored {
+                    return Err(AppError::GitHubApi(
+                        "Cannot verify an anchored Link pagination context".into(),
+                    ));
+                }
+                if next.as_deref().is_some_and(|existing| existing != target) {
+                    return Err(AppError::GitHubApi(
+                        "Conflicting Link pagination continuations".into(),
+                    ));
+                }
+                next = Some(target.to_string());
+            }
+        }
+    }
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -1823,6 +1963,39 @@ mod tests {
     use super::*;
     use mockito;
     use tokio;
+
+    #[test]
+    fn link_pagination_reads_all_fields_and_valid_relation_syntax() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        let mut headers = HeaderMap::new();
+        assert_eq!(next_page(&headers).expect("no Link"), None);
+        headers.append(LINK, HeaderValue::from_static(r#"</previous>; rel="prev"; title="a,b;c", </last>; rel=last"#));
+        headers.append(LINK, HeaderValue::from_static(r#"</next?items=a,b>; ReL="prev NEXT"; title="escaped \"comma,semicolon;""#));
+        assert_eq!(next_page(&headers).expect("all fields and quoted delimiters"), Some("/next?items=a,b".into()));
+        headers.append(LINK, HeaderValue::from_static("</next?items=a,b>; rel=NEXT"));
+        assert_eq!(next_page(&headers).expect("identical next links agree"), Some("/next?items=a,b".into()));
+        headers.append(LINK, HeaderValue::from_static("</other>; rel=next"));
+        assert!(next_page(&headers).expect_err("conflicting continuations").to_string().contains("Conflicting"));
+    }
+
+    #[test]
+    fn malformed_link_pagination_is_an_error_instead_of_completion() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        for value in [
+            "</next>; rel=\"next", "</next>; rel=", "</next>; rel=\"\"",
+            "next; rel=next", "</next> rel=next", "</next>; rel=next; rel=prev",
+            "</next>; rel=next;", "</next>; rel=next; anchor=\"/other\"",
+            "<broken", "></next>; rel=next", "</next>; rel=next; title=bad value",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(LINK, HeaderValue::from_static("</previous>; rel=prev"));
+            headers.append(LINK, HeaderValue::from_str(value).expect("header"));
+            assert!(next_page(&headers).is_err(), "must refuse malformed/unsupported metadata: {value}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.append(LINK, HeaderValue::from_bytes(b"</next>; rel=\"\xff\"").expect("opaque header"));
+        assert!(next_page(&headers).is_err());
+    }
 
     #[tokio::test]
     async fn test_github_client_new() {

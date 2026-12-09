@@ -238,7 +238,7 @@ impl GitHubClient {
                 )));
             }
             let response = self.get(&url).await?;
-            next = next_page(response.headers())
+            next = next_page(response.headers())?
                 .map(|target| {
                     reqwest::Url::parse(&url)
                         .and_then(|base| base.join(&target))
@@ -1055,7 +1055,7 @@ impl GitHubClient {
                         Err(AppError::GitHubResponse {
                             status: reqwest::StatusCode::NOT_FOUND,
                             ..
-                        }) => continue,
+                        }) => return Err(AppError::GitHubApi(format!("Repo {}: unable to verify runtime visibility prerequisite before organization permission expansion; narrow visibility in a separate sync", repo.name))),
                         Err(error) => return Err(error),
                     };
                     is_archived = archived(&current, &repo.name)?;
@@ -1752,6 +1752,7 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             }
         }
         if (repo.actions.as_ref().is_some_and(|a| a.is_managed())
+            || declared.is_some_and(|row| has_visibility_policy_dependency(file, row))
             || file
                 .actions
                 .as_ref()
@@ -5109,7 +5110,7 @@ mod review_regressions {
         let _missing = server
             .mock("GET", "/repos/o/new")
             .with_status(404)
-            .expect(2)
+            .expect(1)
             .create_async()
             .await;
         let _created = server.mock("GET", "/repos/o/new").with_body(r#"{"id":9,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":false}"#).expect(1).create_async().await;
@@ -5122,7 +5123,7 @@ mod review_regressions {
         )
         .await;
         let post = record(&mut server, &writes, "POST", "/orgs/o/repos").await;
-        let saved = file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: new\n  visibility: private\n  settings: {visibility: private}\n");
+        let saved = file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: new\n  visibility: private\n");
         client(&server)
             .sync(saved.path().to_str().expect("path"), false)
             .await
@@ -5390,6 +5391,50 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn actions_envelopes_follow_next_in_later_link_fields() {
+        for (path, key) in [
+            (
+                "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+                "repositories",
+            ),
+            (
+                "/orgs/o/actions/runner-groups?per_page=100",
+                "runner_groups",
+            ),
+            (
+                "/orgs/o/actions/runner-groups/7/workflows?per_page=100",
+                "workflows",
+            ),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let second = format!("{path}&page=2");
+            let first = server
+                .mock("GET", path)
+                .match_header("authorization", "Bearer test-token")
+                .with_header("link", "</previous>; rel=prev; title=\"a,b;c\"")
+                .with_header("link", &format!("<{second}>; ReL=\"prev NEXT\""))
+                .with_body(json!({"total_count":2,key:[{"id":1}]}).to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let last = server
+                .mock("GET", second.as_str())
+                .match_header("authorization", "Bearer test-token")
+                .with_body(json!({"total_count":2,key:[{"id":2}]}).to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let rows: Vec<serde_json::Value> = client(&server)
+                .actions_list(path, key)
+                .await
+                .expect("all pages");
+            assert_eq!(rows, vec![json!({"id":1}), json!({"id":2})]);
+            first.assert_async().await;
+            last.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
     async fn independent_public_inventory_covers_unselected_repositories_on_every_page() {
         let mut server = mockito::Server::new_async().await;
         let authenticated = server
@@ -5400,8 +5445,9 @@ mod review_regressions {
             .create_async()
             .await;
         let public = server.mock("GET", "/orgs/o/repos?type=public&per_page=100").match_header("authorization", mockito::Matcher::Missing)
-            .with_header("link", "</orgs/o/repos?type=public&per_page=100&page=2>; rel=\"next\"")
-            .with_body(r#"[{"id":7,"name":"hidden","private":false,"visibility":"public","archived":false}]"#).expect(2).create_async().await;
+            .with_header("link", "</previous>; rel=\"prev\"; title=\"first, field\"")
+            .with_header("link", "</orgs/o/repos?type=public&per_page=100&page=2>; ReL=\"prev NEXT\"")
+            .with_body(r#"[{"id":7,"name":"hidden","private":false,"visibility":"public","archived":false}]"#).expect(3).create_async().await;
         let page2 = server.mock("GET", "/orgs/o/repos?type=public&per_page=100&page=2").match_header("authorization", mockito::Matcher::Missing)
             .with_body(r#"[{"id":8,"name":"hidden-second","private":false,"visibility":"public","archived":false}]"#).expect(2).create_async().await;
         let _defaults = get(
@@ -5446,6 +5492,24 @@ mod review_regressions {
             .expect(1)
             .create_async()
             .await;
+        let probe = client(&server)
+            .client
+            .public_get(&format!(
+                "{}/orgs/o/repos?type=public&per_page=100",
+                server.url()
+            ))
+            .await
+            .expect("public response");
+        assert_eq!(
+            probe
+                .headers()
+                .get_all(reqwest::header::LINK)
+                .iter()
+                .count(),
+            2,
+            "regression requires two actual HTTP fields"
+        );
+        drop(probe);
         let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\n");
         let path = saved.path().to_str().expect("path");
         assert!(client(&server)
@@ -5471,6 +5535,8 @@ mod review_regressions {
             ("empty_progress", "empty page"),
             ("duplicate", "duplicate repository"),
             ("foreign_link", "outside"),
+            ("invalid_link", "Invalid Link"),
+            ("conflicting_links", "Conflicting Link"),
             ("identity_mismatch", "does not cover"),
         ] {
             let mut server = mockito::Server::new_async().await;
@@ -5520,6 +5586,16 @@ mod review_regressions {
             if case == "foreign_link" {
                 public =
                     public.with_header("link", "<https://example.invalid/repos>; rel=\"next\"");
+            }
+            if case == "invalid_link" {
+                public = public
+                    .with_header("link", "</previous>; rel=prev")
+                    .with_header("link", "</next>; rel=\"next");
+            }
+            if case == "conflicting_links" {
+                public = public
+                    .with_header("link", "</next>; rel=next")
+                    .with_header("link", "</other>; rel=next");
             }
             let _public = public.create_async().await;
             let put = server
@@ -5703,6 +5779,100 @@ mod review_regressions {
             put.assert_async().await;
             patch.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_visibility_prerequisite_without_creation_intent_never_changes_org_policy() {
+        for status in [403, 404, 500] {
+            for creation in ["", "  visibility: private\n"] {
+                for restriction in ["visibility: private", "private: true"] {
+                    let mut server = mockito::Server::new_async().await;
+                    let _defaults = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                    let _unknown = server
+                        .mock("GET", "/repos/o/r")
+                        .with_status(status)
+                        .create_async()
+                        .await;
+                    let _teams = get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await;
+                    let _repos = get(&mut server, "/orgs/o/repos?per_page=100", json!([])).await;
+                    let _members =
+                        get(&mut server, "/orgs/o/members?per_page=100", json!([])).await;
+                    let writes = Arc::new(Mutex::new(Vec::new()));
+                    let _org = record(
+                        &mut server,
+                        &writes,
+                        "PUT",
+                        "/orgs/o/actions/permissions/workflow",
+                    )
+                    .await;
+                    let saved = file(&format!("org: o\nactions: {{default_workflow_permissions: write, can_approve_pull_request_reviews: true}}\nrepos:\n- name: r\n{creation}  settings: {{{restriction}}}\n"));
+                    assert!(client(&server)
+                        .sync(saved.path().to_str().expect("path"), false)
+                        .await
+                        .is_err());
+                    let path = saved.path().to_str().expect("path");
+                    client(&server)
+                        .generate_config_and_write(path, false)
+                        .await
+                        .expect("export retains inaccessible prerequisite");
+                    let exported =
+                        Config::from_file_with_defaults(path, None).expect("reload export");
+                    assert_eq!(exported.repos.len(), 1, "missing declaration retained");
+                    assert!(requested_visibility(&exported.repos[0])
+                        .expect("runtime target")
+                        .is_some());
+                    assert!(
+                        client(&server).sync(path, false).await.is_err(),
+                        "replay refuses unverifiable runtime prerequisite"
+                    );
+                    let observed = writes.lock().expect("writes").clone();
+                    assert!(observed.is_empty(), "unknown runtime prerequisite changed org policy for HTTP{status}: {observed:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn org_only_visibility_dependency_keeps_explicit_unarchive_through_actual_export() {
+        let mut server = mockito::Server::new_async().await;
+        let _fixture = export_fixture_state(&mut server, "r", true).await;
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let _org = record(
+            &mut server,
+            &writes,
+            "PUT",
+            "/orgs/o/actions/permissions/workflow",
+        )
+        .await;
+        let _patch = record(&mut server, &writes, "PATCH", "/repos/o/r").await;
+        let saved = file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: r\n  settings: {visibility: private, archived: false}\n");
+        let path = saved.path().to_str().expect("path");
+        assert!(client(&server)
+            .sync(path, false)
+            .await
+            .expect_err("original narrowing/unarchive must precede inherited expansion")
+            .to_string()
+            .contains("narrow visibility in a separate sync"));
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("actual archived export");
+        let exported = Config::from_file_with_defaults(path, None).expect("reload export");
+        let result = client(&server).sync(path, false).await;
+        assert!(
+            result.is_err(),
+            "export deactivated narrowing: settings {:?}, writes {:?}",
+            exported.repos[0].settings,
+            *writes.lock().expect("writes")
+        );
+        assert_eq!(
+            exported.repos[0]
+                .settings
+                .get("archived")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(writes.lock().expect("writes").is_empty());
     }
 
     #[tokio::test]
