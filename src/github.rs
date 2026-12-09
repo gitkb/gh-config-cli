@@ -3,8 +3,8 @@
 
     This module provides the `GitHubClient` struct and related types for interacting with the GitHub REST API.
     It supports operations such as updating repository settings, managing teams, users, and webhooks, and
-    generating configuration from a GitHub organization. All API interactions are authenticated and support
-    dry-run mode for previewing changes.
+    generating configuration from a GitHub organization. Policy requests are authenticated; public inventory
+    coverage is read without credentials. Dry-run mode previews changes.
 
     Public APIs are documented for maintainability. Internal response structs are used for deserialization.
 */
@@ -452,6 +452,14 @@ impl GitHubClient {
 
     /// Every item of a GitHub list, following `Link: rel="next"` from page to page.
     async fn get_all<T: DeserializeOwned>(&self, url: &str) -> AppResult<Vec<T>> {
+        self.get_all_with_auth(url, true).await
+    }
+
+    async fn get_all_public<T: DeserializeOwned>(&self, url: &str) -> AppResult<Vec<T>> {
+        self.get_all_with_auth(url, false).await
+    }
+
+    async fn get_all_with_auth<T: DeserializeOwned>(&self, url: &str, authenticated: bool) -> AppResult<Vec<T>> {
         let mut items = Vec::new();
         let mut next = Some(url.to_string());
         let mut visited = HashSet::new();
@@ -459,7 +467,10 @@ impl GitHubClient {
             if !visited.insert(url.clone()) {
                 return Err(AppError::GitHubApi(format!("Repeated GitHub inventory page URL {url}")));
             }
-            let response = self.get(&url).await?;
+            if !authenticated && visited.len() > 10_000 {
+                return Err(AppError::GitHubApi("Public inventory exceeds the bounded page limit".into()));
+            }
+            let response = if authenticated { self.get(&url).await? } else { self.client.public_get(&url).await? };
             next = match next_page(response.headers()) {
                 None => None,
                 Some(target) => {
@@ -478,6 +489,9 @@ impl GitHubClient {
             let text = response.text().await?;
             let page: Vec<T> = serde_json::from_str(&text)
                 .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+            if !authenticated && page.is_empty() && next.is_some() {
+                return Err(AppError::GitHubApi("Public inventory has an empty page with a next link".into()));
+            }
             items.extend(page);
         }
         Ok(items)

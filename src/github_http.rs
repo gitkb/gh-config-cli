@@ -47,9 +47,26 @@ impl GitHubHttp {
         accept: &str,
         body: Option<Value>,
     ) -> AppResult<Response> {
+        self.request_with_auth(method, url, accept, body, true)
+            .await
+    }
+
+    /// Public metadata must not inherit an installation-scoped Authorization filter.
+    pub(crate) async fn public_get(&self, url: &str) -> AppResult<Response> {
+        self.request_with_auth(Method::GET, url, "application/vnd.github+json", None, false)
+            .await
+    }
+
+    async fn request_with_auth(
+        &self,
+        method: Method,
+        url: &str,
+        accept: &str,
+        body: Option<Value>,
+        authenticated: bool,
+    ) -> AppResult<Response> {
         if url.trim().is_empty()
-            || self.token.trim().is_empty()
-            || self.token.contains(['\r', '\n'])
+            || authenticated && (self.token.trim().is_empty() || self.token.contains(['\r', '\n']))
         {
             return Err(AppError::GitHubApi(
                 "A nonempty URL and valid GitHub token are required".into(),
@@ -68,9 +85,11 @@ impl GitHubHttp {
             }
             let mut request = client
                 .request(method.clone(), url)
-                .bearer_auth(&self.token)
                 .header("Accept", accept)
                 .header("User-Agent", "gh-config");
+            if authenticated {
+                request = request.bearer_auth(&self.token);
+            }
             if let Some(body) = &body {
                 request = request.json(body);
             }
