@@ -846,7 +846,6 @@ impl GitHubClient {
     ) -> AppResult<std::collections::BTreeMap<u64, usize>> {
         let mut configured = std::collections::BTreeMap::new();
         for (index, repo) in config.repos.iter().enumerate() {
-            let mut alias_evidence = None;
             let live = inventory
                 .iter()
                 .find(|r| r.name.eq_ignore_ascii_case(&repo.name));
@@ -901,24 +900,34 @@ impl GitHubClient {
                             repo.name
                         )));
                     }
-                    let archive = reconcile_archive(
-                        name,
-                        archived(&state, &repo.name)?,
-                        archived(&canonical, name)?,
-                    )?;
                     let known = verified_inventory_identity(inventory, name, id)?;
-                    let archive = reconcile_archive(name, known.archived, archive)?;
-                    let visibility = reconcile_visibility(
-                        name,
-                        detail_visibility(&repo.name, &state)?,
-                        detail_visibility(name, &canonical)?,
-                    )?;
-                    let visibility = reconcile_visibility(
+                    if configured.contains_key(&id) {
+                        return Err(AppError::Config("Multiple repository declarations address the same canonical repository; reconcile aliases before syncing".into()));
+                    }
+                    remember_observation(
+                        observed,
+                        id,
+                        &repo.name,
                         name,
                         (Some(known.private), known.visibility.as_deref()),
-                        (None, visibility.as_deref()),
+                        known.archived,
                     )?;
-                    alias_evidence = Some((archive, visibility));
+                    remember_observation(
+                        observed,
+                        id,
+                        &repo.name,
+                        name,
+                        detail_visibility(&repo.name, &state)?,
+                        archived(&state, &repo.name)?,
+                    )?;
+                    remember_observation(
+                        observed,
+                        id,
+                        &repo.name,
+                        name,
+                        detail_visibility(name, &canonical)?,
+                        archived(&canonical, name)?,
+                    )?;
                     Some(id)
                 } else {
                     None
@@ -942,16 +951,6 @@ impl GitHubClient {
                     (Some(known.private), known.visibility.as_deref()),
                     known.archived,
                 )?;
-                if let Some((archive, visibility)) = alias_evidence {
-                    remember_observation(
-                        observed,
-                        id,
-                        &repo.name,
-                        &known.name,
-                        (Some(known.private), visibility.as_deref()),
-                        archive,
-                    )?;
-                }
             }
         }
         Ok(configured)
@@ -1120,6 +1119,7 @@ impl GitHubClient {
         inventory: &[AdmissionRepo],
         configured: Option<&std::collections::BTreeMap<u64, usize>>,
         policy: &SelfHostedRunners,
+        observed: &mut std::collections::BTreeMap<u64, RepositoryObservation>,
     ) -> AppResult<Vec<u64>> {
         let mut selected_ids = Vec::new();
         for name in &policy.selected_repositories {
@@ -1140,19 +1140,33 @@ impl GitHubClient {
                     .unwrap_or("unknown");
                 return Err(AppError::Config(format!("Runner admission selects {name}, whose top-level visibility is {visibility}. That field is creation-only for an existing repository, but selected-private admission requires a private declaration. Set visibility: private or remove the repository from admission.")));
             }
-            let visibility = if live.private && live.visibility.is_none() {
+            let declared = observed
+                .get(&live.id)
+                .map(|known| known.declared.clone())
+                .unwrap_or_else(|| live.name.clone());
+            remember_observation(
+                observed,
+                live.id,
+                &declared,
+                &live.name,
+                (Some(live.private), live.visibility.as_deref()),
+                live.archived,
+            )?;
+            if observed[&live.id].private == Some(true) && observed[&live.id].visibility.is_none() {
                 let detail = self.get_repo_settings(name).await?;
                 self.verify_repository_detail_identity(name, Some(live.id), &detail)?;
-                reconcile_visibility(
-                    name,
-                    (Some(live.private), live.visibility.as_deref()),
+                remember_observation(
+                    observed,
+                    live.id,
+                    &declared,
+                    &live.name,
                     detail_visibility(name, &detail)?,
-                )?
-            } else {
-                live.visibility.clone()
-            };
-            if !live.private
-                || visibility.as_deref() != Some("private")
+                    archived(&detail, name)?,
+                )?;
+            }
+            let known = &observed[&live.id];
+            if known.private != Some(true)
+                || known.visibility.as_deref() != Some("private")
                 || desired.is_some_and(|r| {
                     r.settings
                         .get("visibility")
@@ -1335,6 +1349,7 @@ impl GitHubClient {
                     admission_inventory.as_deref().unwrap_or(&inventory),
                     Some(&configured),
                     policy,
+                    &mut observed,
                 )
                 .await?;
         }
@@ -2095,10 +2110,17 @@ impl GitHubClient {
                                 inventory,
                                 Some(&configured),
                                 desired,
+                                &mut observed,
                             )
                             .await?;
                             let mut held_ids = self
-                                .validate_runner_selections(file, inventory, None, &policy)
+                                .validate_runner_selections(
+                                    file,
+                                    inventory,
+                                    None,
+                                    &policy,
+                                    &mut observed,
+                                )
                                 .await?;
                             held_ids.sort_unstable();
                             if held_ids != held.selected_ids {
@@ -2328,34 +2350,46 @@ impl GitHubClient {
             {
                 return Err(AppError::GitHubApi(format!("Repo {name}: canonical identity changed during export; refusing to transfer security intent")));
             }
-            let alias_archive = reconcile_archive(
-                canonical,
-                archived(&state, &name)?,
-                archived(&current, canonical)?,
-            )?;
-            reconcile_archive(canonical, imported.archived, alias_archive)?;
-            reconcile_visibility(
+            let mut alias_observations = std::collections::BTreeMap::new();
+            remember_observation(
+                &mut alias_observations,
+                id,
+                &name,
                 canonical,
                 (imported.private, imported.visibility.as_deref()),
-                detail_visibility(canonical, &current)?,
+                imported.archived,
             )?;
-            reconcile_visibility(
+            remember_observation(
+                &mut alias_observations,
+                id,
+                &name,
                 canonical,
                 detail_visibility(&name, &state)?,
+                archived(&state, &name)?,
+            )?;
+            remember_observation(
+                &mut alias_observations,
+                id,
+                &name,
+                canonical,
                 detail_visibility(canonical, &current)?,
+                archived(&current, canonical)?,
             )?;
             if let Some(known) = live
                 .repos
                 .iter()
                 .find(|repo| repo.name.eq_ignore_ascii_case(canonical))
             {
-                reconcile_visibility(
+                remember_observation(
+                    &mut alias_observations,
+                    id,
+                    &name,
                     canonical,
                     (
                         known.visibility.as_deref().map(|v| v != "public"),
                         known.visibility.as_deref(),
                     ),
-                    detail_visibility(canonical, &current)?,
+                    archived(&known.settings, &known.name)?,
                 )?;
             }
             aliases.insert(name.to_ascii_lowercase(), canonical.to_string());
@@ -5014,6 +5048,311 @@ mod review_regressions {
             for write in writes {
                 write.assert_async().await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn alias_boolean_privacy_conflicts_precede_archive_exemptions() {
+        for operation in [
+            "plan", "security", "ordinary", "dry-run", "apply", "populate",
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let fixtures = export_fixture_visibility(&mut server, "new", true, "public").await;
+            fixtures[4].remove_async().await;
+            let row =
+                json!({"id":7,"name":"new","private":false,"visibility":"public","archived":true});
+            let mut reads = Vec::new();
+            for path in [
+                "/orgs/o/repos?type=all&per_page=100",
+                "/orgs/o/repos?type=public&per_page=100",
+            ] {
+                reads.push(
+                    server
+                        .mock("GET", path)
+                        .with_body(json!([row.clone()]).to_string())
+                        .create_async()
+                        .await,
+                );
+            }
+            // Preserve omitted optional fields: get() completes repository fixtures.
+            let detail =
+                json!({"id":7,"name":"new","full_name":"o/new","private":true,"archived":true});
+            for path in ["/repos/o/old", "/repos/o/new"] {
+                reads.push(
+                    server
+                        .mock("GET", path)
+                        .with_body(detail.to_string())
+                        .create_async()
+                        .await,
+                );
+            }
+            let _approval = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let mut writes = Vec::new();
+            for method in ["PUT", "PATCH", "POST", "DELETE"] {
+                writes.push(
+                    server
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: old\n  settings: {archived: true, enabled: false}\n");
+            let path = saved.path().to_str().expect("path");
+            let config = Config::from_file_with_defaults(path, None).expect("config");
+            let mut api = client(&server);
+            let error = match operation {
+                "plan" => api
+                    .plan_actions_policy(&config)
+                    .await
+                    .expect_err("conflicting Boolean evidence")
+                    .to_string(),
+                "security" => api
+                    .diff_security(path)
+                    .await
+                    .expect_err("conflicting Boolean evidence")
+                    .to_string(),
+                "ordinary" => match api.diff(path).await {
+                    Err(error) => error.to_string(),
+                    Ok(drift) => {
+                        assert!(drift, "conflicting visibility cannot converge");
+                        String::new()
+                    }
+                },
+                "dry-run" | "apply" => api
+                    .sync(path, operation == "dry-run")
+                    .await
+                    .expect_err("no writes before reconciliation")
+                    .to_string(),
+                _ => {
+                    let mut live = config.clone();
+                    let mut unread = Vec::new();
+                    api.populate_actions_policy(&mut live, Some(&config), &mut unread, None)
+                        .await
+                        .expect("retain unread declaration");
+                    unread.join("; ")
+                }
+            };
+            assert!(
+                operation == "ordinary" || error.contains("visibility"),
+                "{operation}: {error}"
+            );
+            for write in writes {
+                write.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn export_reconciles_import_alias_and_partial_canonical_visibility_together() {
+        let mut server = mockito::Server::new_async().await;
+        let fixtures = export_fixture_visibility(&mut server, "new", false, "private").await;
+        fixtures[5].remove_async().await;
+        let imported = json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":false});
+        let first = server
+            .mock("GET", "/repos/o/new")
+            .with_body(imported.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let later = server
+            .mock("GET", "/repos/o/new")
+            .with_body(
+                json!({"id":7,"name":"new","full_name":"o/new","private":true,"archived":false})
+                    .to_string(),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let _alias = get(&mut server, "/repos/o/old", json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"internal","archived":false})).await;
+        let mut writes = Vec::new();
+        for method in ["PUT", "PATCH", "POST", "DELETE"] {
+            writes.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        let original = "org: o\nrepos:\n- name: old\n  settings: {name: new}\n  actions: {default_workflow_permissions: write}\n";
+        let saved = file(original);
+        let error = client(&server)
+            .generate_config_and_write(saved.path().to_str().expect("path"), false)
+            .await
+            .expect_err("conflicting imported and alias visibility");
+        assert!(error.to_string().contains("visibility"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(saved.path()).expect("original file"),
+            original
+        );
+        first.assert_async().await;
+        later.assert_async().await;
+        for write in writes {
+            write.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_admission_consumes_alias_visibility_before_detail_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for operation in [
+            "plan", "security", "ordinary", "dry-run", "apply", "populate",
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let fixtures = export_fixture_visibility(&mut server, "new", false, "internal").await;
+            for index in [3, 5] {
+                fixtures[index].remove_async().await;
+            }
+            let row = json!({"id":7,"name":"new","private":true,"archived":false});
+            let mut reads = Vec::new();
+            for path in [
+                "/orgs/o/repos?per_page=100",
+                "/orgs/o/repos?type=all&per_page=100",
+            ] {
+                reads.push(
+                    server
+                        .mock("GET", path)
+                        .with_body(json!([row.clone()]).to_string())
+                        .create_async()
+                        .await,
+                );
+            }
+            let canonical_reads = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&canonical_reads);
+            let expected_reads = if operation == "ordinary" { 2 } else { 1 };
+            reads.push(server.mock("GET", "/repos/o/new").with_body_from_request(move |_| {
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":if index < expected_reads {"internal"} else {"private"},"archived":false}).to_string().into_bytes()
+            }).create_async().await);
+            let _alias = get(&mut server, "/repos/o/old", json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"internal","archived":false})).await;
+            let _workflow = get(&mut server, "/repos/o/old/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _enabled = get(
+                &mut server,
+                "/repos/o/old/actions/permissions",
+                json!({"enabled":false}),
+            )
+            .await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"none"}),
+            )
+            .await;
+            let mut writes = Vec::new();
+            for method in ["PUT", "PATCH", "POST", "DELETE"] {
+                writes.push(
+                    server
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [new]}}\nrepos:\n- name: old\n  visibility: private\n  settings: {enabled: false}\n  actions: {default_workflow_permissions: read}\n");
+            let path = saved.path().to_str().expect("path");
+            let config = Config::from_file_with_defaults(path, None).expect("config");
+            let mut api = client(&server);
+            match operation {
+                "plan" => {
+                    assert!(api.plan_actions_policy(&config).await.is_err());
+                }
+                "security" => {
+                    assert!(api.diff_security(path).await.is_err());
+                }
+                "ordinary" => {
+                    assert!(api.diff(path).await.unwrap_or(true));
+                }
+                "dry-run" | "apply" => {
+                    assert!(api.sync(path, operation == "dry-run").await.is_err());
+                }
+                _ => {
+                    let mut live = config.clone();
+                    let mut unread = Vec::new();
+                    api.populate_actions_policy(&mut live, Some(&config), &mut unread, None)
+                        .await
+                        .expect("retain unread declaration");
+                    assert!(
+                        unread
+                            .iter()
+                            .any(|value| value.contains("runner admission")),
+                        "{unread:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                canonical_reads.load(Ordering::SeqCst),
+                expected_reads,
+                "{operation}: prior internal visibility prevents an independent private fallback"
+            );
+            for write in writes {
+                write.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_alias_partial_visibility_completes_without_losing_boolean_evidence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for exact_private in [true, false] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_body(
+                    json!([{"id":7,"name":"new","private":true,"archived":false}]).to_string(),
+                )
+                .create_async()
+                .await;
+            let _alias = server.mock("GET", "/repos/o/old").with_body(json!({"id":7,"name":"new","full_name":"o/new","private":true,"archived":false}).to_string()).create_async().await;
+            let count = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&count);
+            let canonical = server.mock("GET", "/repos/o/new").with_body_from_request(move |_| {
+                let mut detail = json!({"id":7,"name":"new","full_name":"o/new","private":true,"archived":false});
+                if counter.fetch_add(1, Ordering::SeqCst) > 0 && exact_private {detail["visibility"] = json!("private");}
+                detail.to_string().into_bytes()
+            }).expect(2).create_async().await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"none"}),
+            )
+            .await;
+            let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _workflow = get(&mut server, "/repos/o/old/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _enabled = get(
+                &mut server,
+                "/repos/o/old/actions/permissions",
+                json!({"enabled":false}),
+            )
+            .await;
+            let puts = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let config = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [new]}}\nrepos:\n- name: old\n  visibility: private\n  settings: {enabled: false}\n  actions: {default_workflow_permissions: read}\n", "partial alias").expect("config");
+            let result = client(&server).plan_actions_policy(&config).await;
+            if exact_private {
+                let (_, _, admission, observed) =
+                    result.expect("consistent partial evidence completed");
+                assert_eq!(admission.expect("admission").selected_ids, vec![7]);
+                assert_eq!(observed[&7].declared, "old");
+                assert_eq!(observed[&7].private, Some(true));
+                assert_eq!(observed[&7].visibility.as_deref(), Some("private"));
+            } else {
+                assert!(
+                    result.is_err(),
+                    "Boolean-only non-public evidence is insufficient"
+                );
+            }
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+            canonical.assert_async().await;
+            puts.assert_async().await;
         }
     }
 
