@@ -574,7 +574,7 @@ impl GitHubClient {
 
     /// Creates a repo the config lists and GitHub doesn't have. Its `visibility` must be given: a guess could
     /// publish a private repo.
-    async fn create_repo(&self, repo: &Repo, dry_run: bool) -> AppResult<()> {
+    async fn create_repo(&self, repo: &Repo, dry_run: bool) -> AppResult<Option<actions::VerifiedPatternSupport>> {
         let visibility = repo.visibility.as_deref().ok_or_else(|| {
             AppError::Config(format!("Repo {} is missing or inaccessible on GitHub. Give an explicit `visibility` (public, private, or internal) before considering creation.", repo.name))
         })?;
@@ -582,15 +582,15 @@ impl GitHubClient {
             return Err(AppError::Config(format!("Repo {} has an unsupported creation visibility", repo.name)));
         }
         let target = actions::requested_visibility(repo)?.unwrap_or(visibility);
-        self.verify_action_pattern_support(repo, target == "public").await?;
+        let pattern_support = self.verify_action_pattern_support(repo, target == "public").await?;
         if dry_run {
             println!("[Dry Run] Would create {} repo {}/{}, then apply its settings", visibility, self.org, repo.name);
-            return Ok(());
+            return Ok(pattern_support);
         }
         let url = format!("{}/orgs/{}/repos", self.api_url, self.org);
         self.send_post(&url, json!({ "name": repo.name, "visibility": visibility })).await?;
         info!("Created {} repo {}/{}", visibility, self.org, repo.name);
-        Ok(())
+        Ok(pattern_support)
     }
 
     /// The repo's own `Require CI` ruleset, if it has one: one list request, plus one for its rules when it exists.
@@ -848,12 +848,12 @@ impl GitHubClient {
     /// PATCH (visibility included) comes before anything under it, such as the Actions access level.
     pub async fn update_repo_settings(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, dry_run: bool) -> AppResult<()> {
         actions::validate_actions_settings(repo)?;
-        let observed = self.observe_actions_before_update(repo, current, &only).await?;
+        let observed = self.observe_actions_before_update(repo, current, &only, None).await?;
         self.update_repo_settings_observed(repo, current, only, &observed, dry_run).await
     }
 
     /// Read before activation, then reuse this operation-local observation during the settings write.
-    async fn observe_actions_before_update(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool) -> AppResult<RepoSettings> {
+    async fn observe_actions_before_update(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, support: Option<&actions::VerifiedPatternSupport>) -> AppResult<RepoSettings> {
         let mut managed = repo.clone();
         managed.settings.retain(|key, _| only(key));
         if managed.settings.contains_key("allowed_actions") {
@@ -862,8 +862,8 @@ impl GitHubClient {
         }
         if !actions::has_actions_settings(&managed) { return Ok(RepoSettings::new()); }
         let privacy = actions::detail_visibility(&repo.name, current)?;
-        self.read_declared_actions_settings(&managed,
-            privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply).await
+        self.read_declared_actions_settings_with_support(&managed,
+            privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply, support).await
     }
 
     async fn update_repo_settings_observed(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, observed: &RepoSettings, dry_run: bool) -> AppResult<()> {
@@ -1646,8 +1646,8 @@ impl GitHubClient {
             };
             // Before this repo's first write, created or not.
             check_access_level(repo, found.as_ref())?;
-            let current = match found {
-                Some(current) => current,
+            let (current, pattern_support) = match found {
+                Some(current) => (current, None),
                 None => {
                     if actions::requires_existing_security_scope(&config, repo)? {
                         return Err(actions::missing_security_scope(repo));
@@ -1655,14 +1655,14 @@ impl GitHubClient {
                     if !dry_run {
                         self.verify_creation_admission(repo, creation_admission.as_ref()).await?;
                     }
-                    self.create_repo(repo, dry_run).await?;
+                    let pattern_support = self.create_repo(repo, dry_run).await?;
                     if dry_run {
                         // Nothing to read until it exists; preview deferred security policy too.
                         self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, true).await?;
                         self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, true).await?;
                         continue;
                     }
-                    self.get_repo_settings(&repo.name).await?
+                    (self.get_repo_settings(&repo.name).await?, pattern_support)
                 }
             };
             actions::detail_visibility(&repo.name, &current)?;
@@ -1675,7 +1675,7 @@ impl GitHubClient {
                 continue;
             }
             let settings_filter = |k: &str| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL);
-            let observed = self.observe_actions_before_update(repo, &current, settings_filter).await?;
+            let observed = self.observe_actions_before_update(repo, &current, settings_filter, pattern_support.as_ref()).await?;
             if is_archived {
                 self.set_archived(&repo.name, false, dry_run).await?;
             } else if archive_target == Some(true) {

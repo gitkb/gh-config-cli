@@ -303,12 +303,17 @@ pub(super) fn missing_security_scope(repo: &Repo) -> AppError {
     AppError::GitHubApi(format!("Repo {} is missing or inaccessible; cannot verify its managed security policy or treat a replacement as the previously verified repository. Create the repository first without repository workflow/runner-selection policy. Public fork-approval scope requires a separate Actions disabled staged transition.", repo.name))
 }
 
+/// Minted only by an authenticated Enterprise plan read; scoped to this operation's organization.
+pub(super) struct VerifiedPatternSupport {
+    organization: String,
+}
+
 impl GitHubClient {
     pub(super) async fn verify_action_pattern_support(
         &self,
         repo: &Repo,
         public: bool,
-    ) -> AppResult<()> {
+    ) -> AppResult<Option<VerifiedPatternSupport>> {
         if repo.settings.contains_key("patterns_allowed") && !public {
             // A matching value alone does not prove enforcement: GitHub ignores private
             // repository patterns outside Enterprise, including after a visibility PATCH.
@@ -322,8 +327,11 @@ impl GitHubClient {
             {
                 return Err(AppError::GitHubApi(format!("Repo {}: patterns_allowed on nonpublic repositories requires a verified Enterprise organization plan; GitHub App credentials need Organization plan read permission", repo.name)));
             }
+            return Ok(Some(VerifiedPatternSupport {
+                organization: self.org.clone(),
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) async fn read_declared_actions_settings(
@@ -332,13 +340,26 @@ impl GitHubClient {
         public: bool,
         purpose: ActionsSettingsRead,
     ) -> AppResult<RepoSettings> {
+        self.read_declared_actions_settings_with_support(repo, public, purpose, None)
+            .await
+    }
+
+    pub(super) async fn read_declared_actions_settings_with_support(
+        &self,
+        repo: &Repo,
+        public: bool,
+        purpose: ActionsSettingsRead,
+        support: Option<&VerifiedPatternSupport>,
+    ) -> AppResult<RepoSettings> {
         let target_public = if purpose == ActionsSettingsRead::BeforeApply {
             requested_visibility(repo)?.map_or(public, |visibility| visibility == "public")
         } else {
             public
         };
-        self.verify_action_pattern_support(repo, target_public)
-            .await?;
+        if !support.is_some_and(|proof| proof.organization.eq_ignore_ascii_case(&self.org)) {
+            self.verify_action_pattern_support(repo, target_public)
+                .await?;
+        }
         let mut endpoints = std::collections::BTreeMap::<&str, Vec<&str>>::new();
         let mut settings = RepoSettings::new();
         for (key, endpoint) in ACTIONS_SETTING_FIELDS {
@@ -6033,7 +6054,7 @@ mod review_regressions {
                     let plan = server.mock("GET", "/orgs/o").with_body(json!({"id":1,"login":"o","type":"Organization","plan":{"name":plan_name}}).to_string()).with_body_from_request(move |_| {
                         observed.lock().expect("events").push("plan");
                         json!({"id":1,"login":"o","type":"Organization","plan":{"name":plan_name}}).to_string().into_bytes()
-                    }).expect(if create && supported && !dry_run {2} else {1}).create_async().await;
+                    }).expect(1).create_async().await;
                     let _root = get(
                         &mut server,
                         "/repos/o/r/actions/permissions",
@@ -6089,7 +6110,7 @@ mod review_regressions {
                         if !supported || dry_run {
                             vec!["plan"]
                         } else if create {
-                            vec!["plan", "create", "plan"]
+                            vec!["plan", "create"]
                         } else {
                             vec!["plan", "unarchive"]
                         }
@@ -6103,6 +6124,107 @@ mod review_regressions {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_creation_reuses_verified_plan_and_still_reads_repository_settings() {
+        let mut server = mockito::Server::new_async().await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let missing = server
+            .mock("GET", "/repos/o/r")
+            .with_status(404)
+            .expect(2)
+            .create_async()
+            .await;
+        let current = server.mock("GET", "/repos/o/r").with_body(json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false}).to_string()).expect(1).create_async().await;
+        let _admission = get(
+            &mut server,
+            "/orgs/o/actions/permissions/self-hosted-runners",
+            json!({"enabled_repositories":"none"}),
+        )
+        .await;
+        let observed = Arc::clone(&events);
+        let plan = server
+            .mock("GET", "/orgs/o")
+            .with_body_from_request(move |_| {
+                observed.lock().expect("events").push("plan");
+                br#"{"id":1,"login":"o","type":"Organization","plan":{"name":"enterprise"}}"#
+                    .to_vec()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let repeated = server
+            .mock("GET", "/orgs/o")
+            .with_status(503)
+            .expect(0)
+            .create_async()
+            .await;
+        let observed = Arc::clone(&events);
+        let post = server
+            .mock("POST", "/orgs/o/repos")
+            .match_body(mockito::Matcher::Json(
+                json!({"name":"r","visibility":"public"}),
+            ))
+            .with_status(201)
+            .with_body_from_request(move |_| {
+                observed.lock().expect("events").push("create");
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let observed = Arc::clone(&events);
+        let root = server
+            .mock("GET", "/repos/o/r/actions/permissions")
+            .with_body_from_request(move |_| {
+                observed.lock().expect("events").push("permissions");
+                br#"{"enabled":true,"allowed_actions":"selected"}"#.to_vec()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let observed = Arc::clone(&events);
+        let selected = server
+            .mock("GET", "/repos/o/r/actions/permissions/selected-actions")
+            .with_body_from_request(move |_| {
+                observed.lock().expect("events").push("patterns");
+                br#"{"patterns_allowed":["o/trusted@*"]}"#.to_vec()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let observed = Arc::clone(&events);
+        let patch = server
+            .mock("PATCH", "/repos/o/r")
+            .match_body(mockito::Matcher::Json(json!({"visibility":"private"})))
+            .with_status(204)
+            .with_body_from_request(move |_| {
+                observed.lock().expect("events").push("private");
+                Vec::new()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let puts = server
+            .mock("PUT", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let saved = file("org: o\nrepos:\n- name: r\n  visibility: public\n  settings: {visibility: private, allowed_actions: selected, patterns_allowed: ['o/trusted@*']}\n");
+        client(&server)
+            .sync(saved.path().to_str().expect("path"), false)
+            .await
+            .expect("verified plan survives a later plan outage");
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec!["plan", "create", "permissions", "patterns", "private"]
+        );
+        for mock in [
+            missing, current, plan, repeated, post, root, selected, patch, puts,
+        ] {
+            mock.assert_async().await;
         }
     }
 
