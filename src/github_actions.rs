@@ -1257,11 +1257,12 @@ impl GitHubClient {
         )
     }
 
-    /// Reject fresh archive or identity evidence that cannot support the preflight decision.
+    /// Verify fresh identity, privacy and archive evidence before retaining reconciled
+    /// exact visibility for the subsequent settings comparison.
     pub(super) fn verify_repository_observation_before_apply(
         &self,
         repo: &Repo,
-        current: &RepoSettings,
+        current: &mut RepoSettings,
         observed: &std::collections::BTreeMap<u64, RepositoryObservation>,
     ) -> AppResult<()> {
         let security_sensitive = written_public(repo)?.is_some()
@@ -1277,7 +1278,7 @@ impl GitHubClient {
             .find(|(_, known)| known.declared.eq_ignore_ascii_case(&repo.name))
         {
             self.verify_repository_detail_identity(&known.canonical, Some(*id), current)?;
-            reconcile_visibility(
+            let visibility = reconcile_visibility(
                 &repo.name,
                 (known.private, known.visibility.as_deref()),
                 detail_visibility(&repo.name, current)?,
@@ -1290,6 +1291,9 @@ impl GitHubClient {
                     ))
                 })?;
                 reconcile_archive(&repo.name, known.archived, Some(archive))?;
+            }
+            if let Some(visibility) = visibility {
+                current.insert("visibility".into(), serde_yaml::Value::String(visibility));
             }
         } else if security_sensitive && current_archive.is_none() {
             return Err(AppError::GitHubApi(format!(
@@ -1465,13 +1469,15 @@ impl GitHubClient {
                         live.archived = snapshot.archived;
                         live.visibility = snapshot.visibility.clone();
                     }
-                    if privacy.1 == Some("public") || privacy.0 == Some(false) {
+                    if snapshot.visibility.as_deref() == Some("public")
+                        || snapshot.private == Some(false)
+                    {
                         continue;
                     }
                     if archive && archived(&repo.settings, &repo.name)? != Some(false) {
                         continue;
                     }
-                    if writes_internal && privacy.1 == Some("internal") {
+                    if writes_internal && snapshot.visibility.as_deref() == Some("internal") {
                         continue;
                     }
                     if writes_public {
@@ -6203,6 +6209,162 @@ mod review_regressions {
                 assert!(!drift.expect("known internal security match"));
             }
             policy.assert_async().await;
+            patch.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_visibility_noop_reuses_verified_inventory_when_detail_omits_visibility() {
+        for visibility in [Some("internal"), Some("private"), None] {
+            for operation in ["plan", "security-diff", "dry-run", "apply"] {
+                let mut server = mockito::Server::new_async().await;
+                let mut repository = json!({"id":7,"name":"r","private":true,"archived":false});
+                if let Some(visibility) = visibility {
+                    repository["visibility"] = json!(visibility);
+                }
+                let _inventory = server
+                    .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                    .with_body(json!([repository, {"id":8,"name":"other","private":true,"visibility":"private","archived":false}]).to_string())
+                    .create_async()
+                    .await;
+                let _detail = server
+                    .mock("GET", "/repos/o/r")
+                    .with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false}).to_string())
+                    .create_async()
+                    .await;
+                let _other = server
+                    .mock("GET", "/repos/o/other")
+                    .with_body(json!({"id":8,"name":"other","full_name":"o/other","private":true,"visibility":"private","archived":false}).to_string())
+                    .create_async()
+                    .await;
+                let unchanged = visibility == Some("internal");
+                let admission = server
+                    .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                    .with_body(r#"{"enabled_repositories":"all"}"#)
+                    .expect(if unchanged { 0 } else { 1 })
+                    .create_async()
+                    .await;
+                let patch = server
+                    .mock("PATCH", "/repos/o/r")
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let other_patch = server
+                    .mock("PATCH", "/repos/o/other")
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let yaml = "org: o\nrepos:\n- name: r\n  settings: {visibility: internal}\n- name: other\n";
+                let config = file(yaml);
+                let path = config.path().to_str().expect("path");
+                let mut client = client(&server);
+                let result = match operation {
+                    "plan" => client
+                        .plan_actions_policy(&serde_yaml::from_str(yaml).expect("config"))
+                        .await
+                        .map(|_| false),
+                    "security-diff" => client.diff_security(path).await,
+                    "dry-run" => client.sync(path, true).await.map(|_| false),
+                    _ => client.sync(path, false).await.map(|_| false),
+                };
+                if unchanged {
+                    assert!(!result.unwrap_or_else(|error| panic!("{operation}: {error}")));
+                } else {
+                    assert!(result
+                        .expect_err("unproven internal visibility must retain admission guard")
+                        .to_string()
+                        .contains("before changing visibility"));
+                }
+                admission.assert_async().await;
+                patch.assert_async().await;
+                other_patch.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn visibility_reuse_rejects_fresh_identity_privacy_and_archive_conflicts_before_writes() {
+        for (case, fresh, error) in [
+            (
+                "id",
+                json!({"id":9,"name":"r","full_name":"o/r","private":true,"archived":false}),
+                "repository identity",
+            ),
+            (
+                "owner",
+                json!({"id":7,"name":"r","full_name":"foreign/r","private":true,"archived":false}),
+                "repository identity",
+            ),
+            (
+                "exact visibility",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}),
+                "visibility evidence",
+            ),
+            (
+                "privacy",
+                json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false}),
+                "visibility evidence",
+            ),
+            (
+                "archive",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":true}),
+                "archive state",
+            ),
+            (
+                "missing archive",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true}),
+                "fresh archive state",
+            ),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_body(json!([
+                    {"id":7,"name":"r","private":true,"visibility":"internal","archived":false},
+                    {"id":8,"name":"other","private":true,"visibility":"private","archived":false}
+                ]).to_string())
+                .create_async()
+                .await;
+            let reads = Arc::new(Mutex::new(0));
+            let seen = Arc::clone(&reads);
+            let detail = server
+                .mock("GET", "/repos/o/r")
+                .with_body_from_request(move |_| {
+                    let mut count = seen.lock().expect("reads");
+                    *count += 1;
+                    if *count == 1 {
+                        json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false})
+                    } else {
+                        fresh.clone()
+                    }
+                    .to_string()
+                    .into_bytes()
+                })
+                .expect(2)
+                .create_async()
+                .await;
+            let admission = server
+                .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                .expect(0)
+                .create_async()
+                .await;
+            let patch = server
+                .mock("PATCH", "/repos/o/r")
+                .expect(0)
+                .create_async()
+                .await;
+            let config = file(
+                "org: o\nrepos:\n- name: r\n  settings: {visibility: internal}\n- name: other\n",
+            );
+            let result = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await
+                .expect_err("fresh conflicting evidence must block settings writes")
+                .to_string();
+            assert!(result.contains(error), "{case}: {result}");
+            assert_eq!(*reads.lock().expect("reads"), 2, "{case}");
+            detail.assert_async().await;
+            admission.assert_async().await;
             patch.assert_async().await;
         }
     }

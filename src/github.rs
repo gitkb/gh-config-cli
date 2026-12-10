@@ -1686,7 +1686,7 @@ impl GitHubClient {
             };
             // Before this repo's first write, created or not.
             check_access_level(repo, found.as_ref())?;
-            let (current, pattern_support) = match found {
+            let (mut current, pattern_support) = match found {
                 Some(current) => (current, None),
                 None => {
                     if actions::requires_existing_security_scope(&config, repo)? {
@@ -1705,7 +1705,7 @@ impl GitHubClient {
                     (self.get_repo_settings(&repo.name).await?, pattern_support)
                 }
             };
-            self.verify_repository_observation_before_apply(repo, &current, &repository_observations)?;
+            self.verify_repository_observation_before_apply(repo, &mut current, &repository_observations)?;
             actions::detail_visibility(&repo.name, &current)?;
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
             let is_archived = archived(&current, &repo.name)? == Some(true);
