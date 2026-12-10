@@ -1209,14 +1209,14 @@ impl GitHubClient {
         Ok(selected_ids)
     }
 
-    /// Bind detail evidence to the same canonical repository as the operation inventory.
+    /// Bind fresh detail evidence and return the accumulated observation after validation.
     fn remember_repository_detail(
         &self,
         observed: &mut std::collections::BTreeMap<u64, RepositoryObservation>,
         repo: &Repo,
         known: Option<&AdmissionRepo>,
         current: &RepoSettings,
-    ) -> AppResult<()> {
+    ) -> AppResult<RepositoryObservation> {
         let canonical = current
             .get("name")
             .and_then(|value| value.as_str())
@@ -1254,7 +1254,13 @@ impl GitHubClient {
             canonical,
             privacy,
             archived(current, &repo.name)?,
-        )
+        )?;
+        observed.get(&id).cloned().ok_or_else(|| {
+            AppError::GitHubApi(format!(
+                "Repo {}: missing verified repository observation",
+                repo.name
+            ))
+        })
     }
 
     /// Verify fresh identity, privacy and archive evidence before retaining reconciled
@@ -1764,24 +1770,20 @@ impl GitHubClient {
                     .ok_or_else(|| AppError::GitHubApi(format!("Repo {}: cannot bind Actions disablement to a verified organization repository", repo.name)))?;
                 let canonical = known.name.as_str();
                 self.verify_repository_detail_identity(canonical, Some(known.id), &current)?;
-                self.remember_repository_detail(&mut observed, repo, Some(known), &current)?;
+                let observation =
+                    self.remember_repository_detail(&mut observed, repo, Some(known), &current)?;
                 let is_archived = archived(&current, &repo.name)?.ok_or_else(|| {
                     AppError::GitHubApi(format!("Repo {}: unable to verify archive state before organization permission expansion", repo.name))
                 })?;
                 if is_archived && archived(&repo.settings, &repo.name)? != Some(false) {
                     continue;
                 }
-                let visibility = reconcile_visibility(
-                    &repo.name,
-                    (Some(known.private), known.visibility.as_deref()),
-                    detail_visibility(&repo.name, &current)?,
-                )?;
                 let mut canonical_repo = repo.clone();
                 canonical_repo.name = canonical.to_string();
                 let permissions = self
                     .read_declared_actions_settings(
                         &canonical_repo,
-                        visibility.as_deref() == Some("public"),
+                        observation.visibility.as_deref() == Some("public"),
                         ActionsSettingsRead::Verify,
                     )
                     .await?;
@@ -1817,19 +1819,12 @@ impl GitHubClient {
                     known.map(|repo| repo.id),
                     &current,
                 )?;
-                self.remember_repository_detail(&mut observed, repo, known, &current)?;
+                let observation =
+                    self.remember_repository_detail(&mut observed, repo, known, &current)?;
                 if is_archived && !unarchives {
                     continue;
                 }
-                let live = reconcile_visibility(
-                    &repo.name,
-                    (
-                        known.map(|repo| repo.private),
-                        known.and_then(|repo| repo.visibility.as_deref()),
-                    ),
-                    detail_visibility(&repo.name, &current)?,
-                )?;
-                if visibility_narrows(live.as_deref(), target) {
+                if visibility_narrows(observation.visibility.as_deref(), target) {
                     return Err(AppError::Config(format!("Repo {}: narrow visibility in a separate sync before relaxing organization workflow defaults; inherited permission increases cannot precede that restriction", repo.name)));
                 }
             }
@@ -1893,11 +1888,6 @@ impl GitHubClient {
                             &current,
                         )?;
                         self.remember_repository_detail(&mut observed, repo, Some(live), &current)?;
-                        reconcile_visibility(
-                            &repo.name,
-                            (Some(live.private), None),
-                            detail_visibility(&repo.name, &current)?,
-                        )?;
                     }
                     // Restore ordering for every supported repository setting,
                     // including allowed-actions and selected-actions restrictions.
@@ -9668,6 +9658,192 @@ mod review_regressions {
             ]
         );
         post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn organization_permission_expansion_reuses_accumulated_visibility_with_partial_details()
+    {
+        for repo_count in [1, 2] {
+            for alias in [false, true] {
+                for visibility in [Some("internal"), None, Some("public")] {
+                    for operation in ["plan", "security-diff", "dry-run", "apply"] {
+                        let mut server = mockito::Server::new_async().await;
+                        let declared = if alias { "old" } else { "r" };
+                        let canonical = if alias { "new" } else { "r" };
+                        let private = visibility != Some("public");
+                        let allowed = visibility == Some("internal");
+                        let mut row =
+                            json!({"id":7,"name":canonical,"private":private,"archived":false});
+                        if let Some(visibility) = visibility {
+                            row["visibility"] = json!(visibility);
+                        }
+                        let inventory = server
+                            .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                            .with_body(json!([row,{"id":8,"name":"other","private":true,"visibility":"private","archived":false}]).to_string())
+                            .expect(usize::from(repo_count == 2 || private))
+                            .create_async().await;
+                        let detail = json!({"id":7,"name":canonical,"full_name":format!("o/{canonical}"),"private":private,"archived":false});
+                        let _detail = server
+                            .mock("GET", format!("/repos/o/{declared}").as_str())
+                            .with_body(detail.to_string())
+                            .create_async()
+                            .await;
+                        let _canonical = if alias {
+                            Some(
+                                server
+                                    .mock("GET", "/repos/o/new")
+                                    .with_body(detail.to_string())
+                                    .create_async()
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let _other = server.mock("GET", "/repos/o/other")
+                            .with_body(r#"{"id":8,"name":"other","full_name":"o/other","private":true,"visibility":"private","archived":false}"#)
+                            .create_async().await;
+                        let admission = server
+                            .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                            .with_body(r#"{"enabled_repositories":"none"}"#)
+                            .expect(usize::from(visibility.is_none()))
+                            .create_async()
+                            .await;
+                        let workflow = server.mock("GET", "/orgs/o/actions/permissions/workflow")
+                            .with_body(r#"{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}"#)
+                            .expect(1).create_async().await;
+                        let write = server.mock("PUT", "/orgs/o/actions/permissions/workflow")
+                            .match_body(mockito::Matcher::Json(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":false})))
+                            .with_status(204).expect(usize::from(allowed && operation == "apply"))
+                            .create_async().await;
+                        let patch = server
+                            .mock("PATCH", mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await;
+                        let yaml = format!("org: o\nactions: {{default_workflow_permissions: write, can_approve_pull_request_reviews: false}}\nrepos:\n- name: {declared}\n  settings: {{visibility: internal}}\n{}",
+                            if repo_count == 2 { "- name: other\n" } else { "" });
+                        let saved = file(&yaml);
+                        let path = saved.path().to_str().expect("path");
+                        let mut client = client(&server);
+                        let result = match operation {
+                            "plan" => client
+                                .plan_actions_policy(
+                                    &Config::from_yaml_str(&yaml, "org visibility")
+                                        .expect("config"),
+                                )
+                                .await
+                                .map(|plan| {
+                                    assert_eq!(plan.0.len(), 1);
+                                    true
+                                }),
+                            "security-diff" => client.diff_security(path).await,
+                            "dry-run" => client.sync(path, true).await.map(|_| true),
+                            _ => client.sync(path, false).await.map(|_| true),
+                        };
+                        if allowed {
+                            assert!(result.unwrap_or_else(|error| panic!(
+                                "{repo_count} repos/{alias}/{operation}: {error}"
+                            )));
+                        } else {
+                            assert!(result.expect_err("unproven or actual narrowing must precede organization expansion").to_string().contains("narrow visibility"));
+                        }
+                        inventory.assert_async().await;
+                        admission.assert_async().await;
+                        workflow.assert_async().await;
+                        write.assert_async().await;
+                        patch.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn organization_expansion_rejects_conflicting_fresh_observations_before_writes() {
+        for (case, fresh, error) in [
+            (
+                "id",
+                json!({"id":9,"name":"r","full_name":"o/r","private":true,"archived":false}),
+                "identity",
+            ),
+            (
+                "owner",
+                json!({"id":7,"name":"r","full_name":"foreign/r","private":true,"archived":false}),
+                "identity",
+            ),
+            (
+                "exact visibility",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}),
+                "visibility",
+            ),
+            (
+                "privacy",
+                json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false}),
+                "visibility",
+            ),
+            (
+                "archive",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":true}),
+                "archive",
+            ),
+            (
+                "missing archive",
+                json!({"id":7,"name":"r","full_name":"o/r","private":true}),
+                "archive",
+            ),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let inventory = server.mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_body(r#"[{"id":7,"name":"r","private":true,"visibility":"internal","archived":false}]"#)
+                .expect(1).create_async().await;
+            let reads = Arc::new(Mutex::new(0));
+            let seen = Arc::clone(&reads);
+            let detail =
+                server
+                    .mock("GET", "/repos/o/r")
+                    .with_body_from_request(move |_| {
+                        let mut reads = seen.lock().expect("reads");
+                        *reads += 1;
+                        if *reads == 1 {
+                    json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false})
+                } else { fresh.clone() }.to_string().into_bytes()
+                    })
+                    .expect(2)
+                    .create_async()
+                    .await;
+            let admission = server
+                .mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+                .expect(0)
+                .create_async()
+                .await;
+            let workflow = server.mock("GET", "/orgs/o/actions/permissions/workflow")
+                .with_body(r#"{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}"#)
+                .expect(1).create_async().await;
+            let write = server
+                .mock("PUT", "/orgs/o/actions/permissions/workflow")
+                .with_status(204)
+                .expect(0)
+                .create_async()
+                .await;
+            let patch = server
+                .mock("PATCH", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let config = file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: false}\nrepos:\n- name: r\n  settings: {visibility: internal}\n");
+            let failure = client(&server)
+                .sync(config.path().to_str().expect("path"), false)
+                .await
+                .expect_err("fresh contradictions must block the organization increase")
+                .to_string();
+            assert!(failure.contains(error), "{case}: {failure}");
+            inventory.assert_async().await;
+            detail.assert_async().await;
+            admission.assert_async().await;
+            workflow.assert_async().await;
+            write.assert_async().await;
+            patch.assert_async().await;
+        }
     }
 
     #[tokio::test]
