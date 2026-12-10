@@ -40,6 +40,13 @@ const ACTIONS_SETTING_FIELDS: [(&str, &str); 6] = [
     ("patterns_allowed", "/selected-actions"),
     (ACCESS_LEVEL, "/access"),
 ];
+
+struct UnfilteredConfig {
+    config: Config,
+    unread: Vec<String>,
+    unrecorded: Vec<String>,
+    access_observations: std::collections::BTreeMap<String, Option<String>>,
+}
 /// The repo ruleset `required_checks` is kept in. gh-config owns every rule in it.
 const REQUIRE_CI: &str = "Require CI";
 const REQUIRED_STATUS_CHECKS: &str = "required_status_checks";
@@ -1190,7 +1197,7 @@ impl GitHubClient {
             check_archived(file)?;
             check_access_levels(file)?;
         }
-        let (mut config, mut unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let UnfilteredConfig { mut config, mut unread, unrecorded, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
         let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread).await?;
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
@@ -1351,7 +1358,7 @@ impl GitHubClient {
     /// one webhook per repo, which of a repo's webhooks to record. Without a default, the first webhook found is it.
     /// Also returns what couldn't be read and so is the file's, not GitHub's (a repo's webhook, ...), and what
     /// couldn't be read and isn't in the file, so the config doesn't record it.
-    async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<(Config, Vec<String>, Vec<String>)> {
+    async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<UnfilteredConfig> {
         let mut default_webhook = file
             .and_then(|file| file.default_webhook.clone())
             .map(|wh| WebhookConfig { events: sorted(&wh.events), ..wh });
@@ -1359,6 +1366,7 @@ impl GitHubClient {
          let mut repos = Vec::new();
         let mut unread = Vec::new();
         let mut unrecorded = Vec::new();
+        let mut access_observations = std::collections::BTreeMap::new();
         let actions = match self.read_org_actions().await {
             Ok(actions) => Some(actions),
             Err(e) => {
@@ -1429,7 +1437,9 @@ impl GitHubClient {
             let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
-                match self.get_access_level(&name).await {
+                let observation = self.get_access_level(&name).await;
+                access_observations.insert(name.to_ascii_lowercase(), observation.as_ref().ok().cloned());
+                match observation {
                     Ok(level) if level != "none" => {
                         settings.insert(ACCESS_LEVEL.to_string(), serde_yaml::Value::String(level));
                     }
@@ -1567,7 +1577,7 @@ impl GitHubClient {
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
         self.populate_actions_policy(&mut config, file, &mut unread, admission_inventory.as_deref()).await?;
-        Ok((config, unread, unrecorded))
+        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations })
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
@@ -1624,7 +1634,7 @@ impl GitHubClient {
             };
             // Before this repo's first write, created or not.
             check_access_level(repo, found.as_ref())?;
-            let mut current = match found {
+            let current = match found {
                 Some(current) => current,
                 None => {
                     if actions::requires_existing_security_scope(&config, repo)? {
@@ -1643,16 +1653,9 @@ impl GitHubClient {
                     self.get_repo_settings(&repo.name).await?
                 }
             };
-            // The access level exists only on private repos. Read it only when the config names it, so it's written
-            // only when it differs. A repo the settings make private now has none to read: it's written after the
-            // visibility PATCH (URL order, see `update_repo_settings`).
+            // The settings updater reads declared Actions controls once, using the live mode and visibility.
             actions::detail_visibility(&repo.name, &current)?;
-            let now_public = current.get("visibility").and_then(|v| v.as_str()) == Some("public");
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
-            if repo.settings.contains_key(ACCESS_LEVEL) && !now_public {
-                let level = self.get_access_level(&repo.name).await?;
-                current.insert(ACCESS_LEVEL.to_string(), serde_yaml::Value::String(level));
-            }
             match (archived(&current, &repo.name)? == Some(true), archived(&repo.settings, &repo.name)?) {
                 (true, Some(false)) => self.set_archived(&repo.name, false, dry_run).await?,
                 (true, desired) => {
@@ -1719,7 +1722,7 @@ impl GitHubClient {
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+        let UnfilteredConfig { config: github_config, mut unread, access_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
@@ -1765,7 +1768,17 @@ impl GitHubClient {
                     remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
                 }
                 if actions::has_actions_settings(local) {
-                    match self.read_declared_actions_settings(local, remote.visibility.as_deref() == Some("public"), actions::ActionsSettingsRead::Verify).await {
+                    let mut request = local.clone();
+                    if request.settings.contains_key(ACCESS_LEVEL) {
+                        if let Some(observed) = access_observations.get(&remote.name.to_ascii_lowercase()) {
+                            // Keep a failed observation unresolved; do not retry or mistake retained intent for live state.
+                            request.settings.remove(ACCESS_LEVEL);
+                            if let Some(level) = observed {
+                                remote.settings.insert(ACCESS_LEVEL.into(), serde_yaml::Value::String(level.clone()));
+                            }
+                        }
+                    }
+                    match self.read_declared_actions_settings(&request, remote.visibility.as_deref() == Some("public"), actions::ActionsSettingsRead::Verify).await {
                         Ok(settings) => remote.settings.extend(settings),
                         Err(error) => {
                             error!("Repo {}: cannot compare Actions settings: {}", local.name, error);
