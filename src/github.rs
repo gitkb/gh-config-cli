@@ -46,6 +46,7 @@ struct UnfilteredConfig {
     unread: Vec<String>,
     unrecorded: Vec<String>,
     access_observations: std::collections::BTreeMap<String, Option<String>>,
+    archive_observations: std::collections::BTreeMap<String, Option<bool>>,
 }
 /// The repo ruleset `required_checks` is kept in. gh-config owns every rule in it.
 const REQUIRE_CI: &str = "Require CI";
@@ -1213,8 +1214,8 @@ impl GitHubClient {
             check_archived(file)?;
             check_access_levels(file)?;
         }
-        let UnfilteredConfig { mut config, mut unread, unrecorded, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
-        let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread).await?;
+        let UnfilteredConfig { mut config, mut unread, unrecorded, archive_observations, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread, &archive_observations).await?;
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
             println!("Declarations preserved for unresolved live state: {}", unread.join(", "));
@@ -1383,6 +1384,7 @@ impl GitHubClient {
         let mut unread = Vec::new();
         let mut unrecorded = Vec::new();
         let mut access_observations = std::collections::BTreeMap::new();
+        let mut archive_observations = std::collections::BTreeMap::new();
         let actions = match self.read_org_actions().await {
             Ok(actions) => Some(actions),
             Err(e) => {
@@ -1402,7 +1404,7 @@ impl GitHubClient {
         let team_ids = self.team_ids().await?;
         let repo_url = format!("{}/orgs/{}/repos?per_page=100", self.api_url, self.org);
         let repo_json: Vec<serde_json::Value> = self.get_all(&repo_url).await?;
-        let admission_inventory = if file.and_then(|file| file.actions.as_ref()).and_then(|actions| actions.self_hosted_runners.as_ref()).is_some() {
+        let mut admission_inventory = if file.and_then(|file| file.actions.as_ref()).is_some_and(|actions| actions.self_hosted_runners.is_some() || actions.approval_policy.is_some()) {
             Some(repo_json.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<actions::AdmissionRepo>, _>>()?)
         } else {None};
 
@@ -1416,10 +1418,13 @@ impl GitHubClient {
             }
             actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
+            let inventory_archive = repo.get("archived").map(|value| value.as_bool().ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed inventory archive state")))).transpose()?;
             let mut detail_evidence = (None, None);
+            let mut detail_archive = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
                     self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+                    detail_archive = archived(&full_settings, &name)?;
                     let evidence = actions::detail_visibility(&name, &full_settings)?;
                     detail_evidence = (evidence.0, evidence.1.map(str::to_string));
                     let mut manageable_settings = RepoSettings::new();
@@ -1444,6 +1449,13 @@ impl GitHubClient {
                 }
             };
 
+            let archive = actions::reconcile_archive(&name, inventory_archive, detail_archive)?;
+            archive_observations.insert(name.to_ascii_lowercase(), archive);
+            if archive.is_none() {unread.push(format!("{name} (archive state)"));}
+            if archive == Some(true) {settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true));}
+            if let Some(inventory) = admission_inventory.as_mut() {
+                actions::update_import_archive(inventory, &name, archive)?;
+            }
             let visibility = actions::reconcile_visibility(&name,
                 (repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str())),
                 (detail_evidence.0, detail_evidence.1.as_deref()))?;
@@ -1593,7 +1605,7 @@ impl GitHubClient {
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
         self.populate_actions_policy(&mut config, file, &mut unread, admission_inventory.as_deref()).await?;
-        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations })
+        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations, archive_observations })
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
@@ -1625,6 +1637,7 @@ impl GitHubClient {
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
         let creation_admission = actions_plan.2.clone();
+        let repository_observations = actions_plan.3.clone();
         let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
         for team in &config.teams {
             info!("Processing team: {}", team.name);
@@ -1669,6 +1682,7 @@ impl GitHubClient {
                     (self.get_repo_settings(&repo.name).await?, pattern_support)
                 }
             };
+            self.verify_repository_observation_before_apply(repo, &current, &repository_observations)?;
             actions::detail_visibility(&repo.name, &current)?;
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
             let is_archived = archived(&current, &repo.name)? == Some(true);

@@ -174,6 +174,85 @@ pub(super) fn reconcile_visibility(
         .or_else(|| (private == Some(false)).then(|| "public".into())))
 }
 
+pub(super) fn reconcile_archive(
+    name: &str,
+    inventory: Option<bool>,
+    detail: Option<bool>,
+) -> AppResult<Option<bool>> {
+    if inventory.zip(detail).is_some_and(|(a, b)| a != b) {
+        return Err(AppError::GitHubApi(format!(
+            "Repo {name}: conflicting inventory and detail archive state"
+        )));
+    }
+    Ok(detail.or(inventory))
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RepositoryObservation {
+    declared: String,
+    canonical: String,
+    archived: Option<bool>,
+    private: Option<bool>,
+    visibility: Option<String>,
+}
+
+pub(super) type PolicyPlan = (
+    Vec<PolicyChange>,
+    Vec<String>,
+    Option<AdmissionSnapshot>,
+    std::collections::BTreeMap<u64, RepositoryObservation>,
+);
+
+fn remember_observation(
+    observed: &mut std::collections::BTreeMap<u64, RepositoryObservation>,
+    id: u64,
+    declared: &str,
+    canonical: &str,
+    privacy: (Option<bool>, Option<&str>),
+    archive: Option<bool>,
+) -> AppResult<()> {
+    if id == 0 {
+        return Err(AppError::GitHubApi(format!(
+            "Repo {declared}: repository observation has no positive identity"
+        )));
+    }
+    if let Some(known) = observed.get_mut(&id) {
+        if !known.canonical.eq_ignore_ascii_case(canonical)
+            || !known.declared.eq_ignore_ascii_case(declared)
+        {
+            return Err(AppError::GitHubApi(format!(
+                "Repo {declared}: repository observation identity changed"
+            )));
+        }
+        known.visibility = reconcile_visibility(
+            canonical,
+            (known.private, known.visibility.as_deref()),
+            privacy,
+        )?;
+        known.private = known.private.or(privacy.0);
+        known.archived = reconcile_archive(canonical, known.archived, archive)?;
+    } else {
+        observed.insert(
+            id,
+            RepositoryObservation {
+                declared: declared.into(),
+                canonical: canonical.into(),
+                archived: archive,
+                private: privacy.0,
+                visibility: privacy.1.map(str::to_string),
+            },
+        );
+    }
+    Ok(())
+}
+
+fn deserialize_optional_archive<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    // Omission is unknown; a present null or non-Boolean value is malformed.
+    bool::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug)]
 pub(super) struct PolicyChange {
     method: Method,
@@ -192,10 +271,24 @@ pub(super) struct AdmissionRepo {
     id: u64,
     name: String,
     private: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_archive")]
     archived: Option<bool>,
     #[serde(default)]
     visibility: Option<String>,
+}
+
+pub(super) fn update_import_archive(
+    inventory: &mut [AdmissionRepo],
+    name: &str,
+    archive: Option<bool>,
+) -> AppResult<()> {
+    if let Some(known) = inventory
+        .iter_mut()
+        .find(|known| known.name.eq_ignore_ascii_case(name))
+    {
+        known.archived = reconcile_archive(name, known.archived, archive)?;
+    }
+    Ok(())
 }
 
 fn verified_inventory_identity<'a>(
@@ -762,6 +855,23 @@ impl GitHubClient {
                             repo.name
                         )));
                     }
+                    let archive = reconcile_archive(
+                        name,
+                        archived(&state, &repo.name)?,
+                        archived(&canonical, name)?,
+                    )?;
+                    let known = verified_inventory_identity(inventory, name, id)?;
+                    reconcile_archive(name, known.archived, archive)?;
+                    reconcile_visibility(
+                        name,
+                        detail_visibility(&repo.name, &state)?,
+                        detail_visibility(name, &canonical)?,
+                    )?;
+                    reconcile_visibility(
+                        name,
+                        (Some(known.private), known.visibility.as_deref()),
+                        detail_visibility(name, &canonical)?,
+                    )?;
                     Some(id)
                 } else {
                     None
@@ -844,6 +954,7 @@ impl GitHubClient {
         inventory: &[AdmissionRepo],
         desired: ForkApprovalPolicy,
         configured: &std::collections::BTreeMap<u64, usize>,
+        mut observed: Option<&mut std::collections::BTreeMap<u64, RepositoryObservation>>,
     ) -> AppResult<Vec<PolicyChange>> {
         let mut plan = Vec::new();
         // Repository overrides can weaken an otherwise matching organization
@@ -862,14 +973,34 @@ impl GitHubClient {
             }
             let is_archived = match repo.archived {
                 Some(value) => value,
-                None => archived(&self.get_repo_settings(&repo.name).await?, &repo.name)?
-                    .ok_or_else(|| {
+                None => {
+                    let detail = self.get_repo_settings(&repo.name).await?;
+                    self.verify_repository_detail_identity(&repo.name, Some(repo.id), &detail)?;
+                    reconcile_visibility(
+                        &repo.name,
+                        (Some(repo.private), repo.visibility.as_deref()),
+                        detail_visibility(&repo.name, &detail)?,
+                    )?;
+                    archived(&detail, &repo.name)?.ok_or_else(|| {
                         AppError::GitHubApi(format!(
                             "Repo {}: unable to verify archive state",
                             repo.name
                         ))
-                    })?,
+                    })?
+                }
             };
+            if let (Some(index), Some(observed)) =
+                (configured.get(&repo.id), observed.as_deref_mut())
+            {
+                remember_observation(
+                    observed,
+                    repo.id,
+                    &config.repos[*index].name,
+                    &repo.name,
+                    (Some(repo.private), repo.visibility.as_deref()),
+                    Some(is_archived),
+                )?;
+            }
             let declared = configured.get(&repo.id).map(|index| &config.repos[*index]);
             let unarchives = declared
                 .map(|r| archived(&r.settings, &r.name))
@@ -961,11 +1092,99 @@ impl GitHubClient {
         Ok(selected_ids)
     }
 
-    /// Preflight *all* security policy reads and validation before performing any writes.
-    pub(super) async fn plan_actions_policy(
+    /// Bind detail evidence to the same canonical repository as the operation inventory.
+    fn remember_repository_detail(
         &self,
-        config: &Config,
-    ) -> AppResult<(Vec<PolicyChange>, Vec<String>, Option<AdmissionSnapshot>)> {
+        observed: &mut std::collections::BTreeMap<u64, RepositoryObservation>,
+        repo: &Repo,
+        known: Option<&AdmissionRepo>,
+        current: &RepoSettings,
+    ) -> AppResult<()> {
+        let canonical = current
+            .get("name")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| {
+                AppError::GitHubApi(format!("Repo {}: missing canonical name", repo.name))
+            })?;
+        let id = current
+            .get("id")
+            .and_then(|value| value.as_u64())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                AppError::GitHubApi(format!(
+                    "Repo {}: missing positive repository identity",
+                    repo.name
+                ))
+            })?;
+        self.verify_repository_detail_identity(
+            known.map_or(canonical, |known| known.name.as_str()),
+            Some(known.map_or(id, |known| known.id)),
+            current,
+        )?;
+        let privacy = detail_visibility(&repo.name, current)?;
+        if let Some(known) = known {
+            reconcile_visibility(
+                &repo.name,
+                (Some(known.private), known.visibility.as_deref()),
+                privacy,
+            )?;
+            reconcile_archive(&repo.name, known.archived, archived(current, &repo.name)?)?;
+        }
+        remember_observation(
+            observed,
+            id,
+            &repo.name,
+            canonical,
+            privacy,
+            archived(current, &repo.name)?,
+        )
+    }
+
+    /// Reject fresh archive or identity evidence that cannot support the preflight decision.
+    pub(super) fn verify_repository_observation_before_apply(
+        &self,
+        repo: &Repo,
+        current: &RepoSettings,
+        observed: &std::collections::BTreeMap<u64, RepositoryObservation>,
+    ) -> AppResult<()> {
+        let security_sensitive = written_public(repo)?.is_some()
+            || has_actions_settings(repo)
+            || repo
+                .actions
+                .as_ref()
+                .is_some_and(|policy| policy.is_managed())
+            || repo.settings.contains_key(ARCHIVED);
+        let current_archive = archived(current, &repo.name)?;
+        if let Some((id, known)) = observed
+            .iter()
+            .find(|(_, known)| known.declared.eq_ignore_ascii_case(&repo.name))
+        {
+            self.verify_repository_detail_identity(&known.canonical, Some(*id), current)?;
+            reconcile_visibility(
+                &repo.name,
+                (known.private, known.visibility.as_deref()),
+                detail_visibility(&repo.name, current)?,
+            )?;
+            if security_sensitive || known.archived.is_some() {
+                let archive = current_archive.ok_or_else(|| {
+                    AppError::GitHubApi(format!(
+                        "Repo {}: unable to verify fresh archive state before apply",
+                        repo.name
+                    ))
+                })?;
+                reconcile_archive(&repo.name, known.archived, Some(archive))?;
+            }
+        } else if security_sensitive && current_archive.is_none() {
+            return Err(AppError::GitHubApi(format!(
+                "Repo {}: unable to verify archive state before apply",
+                repo.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Preflight security policy reads and validation before performing any writes.
+    pub(super) async fn plan_actions_policy(&self, config: &Config) -> AppResult<PolicyPlan> {
         check_archived(config)?;
         check_access_levels(config)?;
         if !config.org.eq_ignore_ascii_case(&self.org) {
@@ -1025,6 +1244,23 @@ impl GitHubClient {
         } else {
             std::collections::BTreeMap::new()
         };
+        let mut observed = std::collections::BTreeMap::new();
+        for (id, index) in &configured {
+            let live = inventory
+                .iter()
+                .find(|repo| repo.id == *id)
+                .ok_or_else(|| {
+                    AppError::GitHubApi("Configured repository missing from inventory".into())
+                })?;
+            remember_observation(
+                &mut observed,
+                *id,
+                &config.repos[*index].name,
+                &live.name,
+                (Some(live.private), live.visibility.as_deref()),
+                live.archived,
+            )?;
+        }
         for (index, repo) in config.repos.iter().enumerate() {
             if !configured.values().any(|known| *known == index)
                 && requires_existing_security_scope(config, repo)?
@@ -1046,7 +1282,8 @@ impl GitHubClient {
         // Also protect visibility changes when this config does not manage runner admission.
         let mut publishes = Vec::new();
         let mut publication_identities = Vec::new();
-        let mut archived_publication_skips = std::collections::HashSet::new();
+        let mut enters_public = std::collections::HashSet::new();
+        let mut public_creations = std::collections::HashSet::new();
         for repo in &config.repos {
             let writes_public = written_public(repo)? == Some(true);
             let writes_internal =
@@ -1063,50 +1300,19 @@ impl GitHubClient {
             }
             match self.get_repo_settings(&repo.name).await {
                 Ok(state) if writes_public || writes_internal => {
-                    let visibility = state.get("visibility").and_then(|v| v.as_str());
-                    let private = state.get("private").and_then(|v| v.as_bool());
-                    consistent_visibility(&repo.name, private, visibility)?;
-                    if state.contains_key("private") && private.is_none()
-                        || state.contains_key("visibility")
-                            && !matches!(visibility, Some("public" | "private" | "internal"))
-                        || visibility.is_none() && private.is_none()
-                    {
-                        return Err(AppError::GitHubApi(format!("Repo {}: unverifiable or inconsistent live visibility before changing visibility", repo.name)));
+                    let privacy = detail_visibility(&repo.name, &state)?;
+                    if privacy.0.is_none() && privacy.1.is_none() {
+                        return Err(AppError::GitHubApi(format!(
+                            "Repo {}: unverifiable live visibility before changing visibility",
+                            repo.name
+                        )));
                     }
-                    if visibility == Some("public") || private == Some(false) {
-                        continue;
-                    }
-                    if archived(&state, &repo.name)? == Some(true)
-                        && archived(&repo.settings, &repo.name)? != Some(false)
-                    {
-                        archived_publication_skips.insert(repo.name.to_ascii_lowercase());
-                        continue;
-                    }
-                    // GitHub keeps old names as redirects after a rename. Check the
-                    // canonical live identity so an alias cannot evade admission removal.
                     let name = state.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
                         AppError::GitHubApi(format!("Repo {} has no canonical name", repo.name))
                     })?;
-                    if !state
-                        .get("full_name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|full| {
-                            full.eq_ignore_ascii_case(&format!("{}/{name}", self.org))
-                        })
-                    {
-                        return Err(AppError::GitHubApi(format!("Repo {}: publication metadata does not verify ownership by {}; refusing a transferred or unverifiable repository", repo.name, self.org)));
-                    }
-                    // Internal repositories also have private:true. A proven
-                    // internal-to-internal no-op does not widen runner access.
-                    if writes_internal
-                        && state.get("visibility").and_then(|value| value.as_str())
-                            == Some("internal")
-                    {
-                        continue;
-                    }
                     let id = state
                         .get("id")
-                        .and_then(|value| value.as_u64())
+                        .and_then(|v| v.as_u64())
                         .filter(|id| *id > 0)
                         .ok_or_else(|| {
                             AppError::GitHubApi(format!(
@@ -1114,6 +1320,48 @@ impl GitHubClient {
                                 repo.name
                             ))
                         })?;
+                    self.verify_repository_detail_identity(name, Some(id), &state).map_err(|error| AppError::GitHubApi(format!("Repo {}: publication metadata does not verify identity or ownership by {}: {error}", repo.name, self.org)))?;
+                    if !inventory.is_empty() {
+                        verified_inventory_identity(&inventory, name, id)?;
+                    }
+                    let detail_archive = archived(&state, &repo.name)?;
+                    remember_observation(
+                        &mut observed,
+                        id,
+                        &repo.name,
+                        name,
+                        privacy,
+                        detail_archive,
+                    )?;
+                    let snapshot = observed.get(&id).ok_or_else(|| {
+                        AppError::GitHubApi(format!(
+                            "Repo {}: missing verified repository observation",
+                            repo.name
+                        ))
+                    })?;
+                    let archive = snapshot.archived.ok_or_else(|| {
+                        AppError::GitHubApi(format!(
+                            "Repo {}: unable to verify archive state before visibility planning",
+                            repo.name
+                        ))
+                    })?;
+                    // Any later guard uses this reconciled snapshot, rather than a stale inventory exemption.
+                    if let Some(live) = inventory.iter_mut().find(|live| live.id == id) {
+                        live.archived = snapshot.archived;
+                        live.visibility = snapshot.visibility.clone();
+                    }
+                    if privacy.1 == Some("public") || privacy.0 == Some(false) {
+                        continue;
+                    }
+                    if archive && archived(&repo.settings, &repo.name)? != Some(false) {
+                        continue;
+                    }
+                    if writes_internal && privacy.1 == Some("internal") {
+                        continue;
+                    }
+                    if writes_public {
+                        enters_public.insert(id);
+                    }
                     publication_identities.push((id, name.to_string()));
                     publishes.push(name.to_string());
                 }
@@ -1124,6 +1372,9 @@ impl GitHubClient {
                     // A 404 can mean absence or inaccessible metadata. It never
                     // proves identity; if creation succeeds, however, any public
                     // phase must already have safe owning-organization admission.
+                    if repo.visibility.as_deref() == Some("public") || writes_public {
+                        public_creations.insert(repo.name.to_ascii_lowercase());
+                    }
                     match repo.visibility.as_deref() {
                         Some("public") => publishes.push(repo.name.clone()),
                         Some("private") if writes_public || writes_internal => publishes.push(repo.name.clone()),
@@ -1155,6 +1406,14 @@ impl GitHubClient {
                         .collect();
                     if by_id.len() != 1 || by_name.len() != 1 || by_name[0].id != *id {
                         return Err(AppError::GitHubApi(format!("Repo {name}: publication identity conflicts with the runner-admission inventory")));
+                    }
+                    if let Some(snapshot) = observed.get(id) {
+                        reconcile_archive(name, by_id[0].archived, snapshot.archived)?;
+                        reconcile_visibility(
+                            name,
+                            (Some(by_id[0].private), by_id[0].visibility.as_deref()),
+                            (snapshot.private, snapshot.visibility.as_deref()),
+                        )?;
                     }
                 }
             }
@@ -1238,19 +1497,12 @@ impl GitHubClient {
             }
         }
         if let Some(desired) = config.actions.as_ref().and_then(|a| a.approval_policy) {
-            for repo in &config.repos {
-                let live = configured
-                    .iter()
-                    .find(|(_, index)| config.repos[**index].name.eq_ignore_ascii_case(&repo.name))
-                    .and_then(|(id, _)| inventory.iter().find(|r| r.id == *id));
-                let stays_archived = archived_publication_skips
-                    .contains(&repo.name.to_ascii_lowercase())
-                    || live.is_some_and(|r| r.archived == Some(true))
-                        && archived(&repo.settings, &repo.name)? != Some(false);
-                let future_public = !stays_archived
-                    && (live.is_none() && repo.visibility.as_deref() == Some("public")
-                        || written_public(repo)? == Some(true) && live.is_none_or(|r| r.private));
-                if future_public {
+            for (row_index, repo) in config.repos.iter().enumerate() {
+                if public_creations.contains(&repo.name.to_ascii_lowercase())
+                    || configured
+                        .iter()
+                        .any(|(id, index)| *index == row_index && enters_public.contains(id))
+                {
                     return Err(AppError::Config(format!("Repo {}: cannot verify effective fork-PR approval before public creation or publication. Use a separate reviewed transition with Actions disabled, configure and verify fork approval after publication, then re-enable Actions and reconcile policy.", repo.name)));
                 }
             }
@@ -1275,8 +1527,14 @@ impl GitHubClient {
                 });
             }
             plan.extend(
-                self.public_fork_approval_plan(config, &inventory, desired, &configured)
-                    .await?,
+                self.public_fork_approval_plan(
+                    config,
+                    &inventory,
+                    desired,
+                    &configured,
+                    Some(&mut observed),
+                )
+                .await?,
             );
         }
         if let Some(groups) = &config.runner_groups {
@@ -1359,6 +1617,7 @@ impl GitHubClient {
                     .ok_or_else(|| AppError::GitHubApi(format!("Repo {}: cannot bind Actions disablement to a verified organization repository", repo.name)))?;
                 let canonical = known.name.as_str();
                 self.verify_repository_detail_identity(canonical, Some(known.id), &current)?;
+                self.remember_repository_detail(&mut observed, repo, Some(known), &current)?;
                 let is_archived = archived(&current, &repo.name)?.ok_or_else(|| {
                     AppError::GitHubApi(format!("Repo {}: unable to verify archive state before organization permission expansion", repo.name))
                 })?;
@@ -1411,6 +1670,7 @@ impl GitHubClient {
                     known.map(|repo| repo.id),
                     &current,
                 )?;
+                self.remember_repository_detail(&mut observed, repo, known, &current)?;
                 if is_archived && !unarchives {
                     continue;
                 }
@@ -1485,6 +1745,7 @@ impl GitHubClient {
                             Some(live.id),
                             &current,
                         )?;
+                        self.remember_repository_detail(&mut observed, repo, Some(live), &current)?;
                         reconcile_visibility(
                             &repo.name,
                             (Some(live.private), None),
@@ -1504,13 +1765,19 @@ impl GitHubClient {
                     let is_archived = match live.archived {
                         Some(value) => value,
                         None if changed => {
-                            archived(&self.get_repo_settings(&repo.name).await?, &repo.name)?
-                                .ok_or_else(|| {
-                                    AppError::GitHubApi(format!(
-                                        "Repo {}: unable to verify archive state",
-                                        repo.name
-                                    ))
-                                })?
+                            let current = self.get_repo_settings(&repo.name).await?;
+                            self.remember_repository_detail(
+                                &mut observed,
+                                repo,
+                                Some(live),
+                                &current,
+                            )?;
+                            archived(&current, &repo.name)?.ok_or_else(|| {
+                                AppError::GitHubApi(format!(
+                                    "Repo {}: unable to verify archive state",
+                                    repo.name
+                                ))
+                            })?
                         }
                         None => false,
                     };
@@ -1617,7 +1884,7 @@ impl GitHubClient {
             policy: normalized_policy(policy.clone()),
             selected_ids,
         });
-        Ok((org_relaxation_guards, unmanaged, admission))
+        Ok((org_relaxation_guards, unmanaged, admission, observed))
     }
 
     async fn apply_action_change(&self, change: &PolicyChange, dry_run: bool) -> AppResult<()> {
@@ -1652,7 +1919,7 @@ impl GitHubClient {
 
     pub(super) async fn apply_actions_policy(
         &self,
-        (plan, unmanaged, _): (Vec<PolicyChange>, Vec<String>, Option<AdmissionSnapshot>),
+        (plan, unmanaged, _, _): PolicyPlan,
         dry_run: bool,
     ) -> AppResult<Vec<PolicyChange>> {
         for warning in unmanaged {
@@ -1700,7 +1967,7 @@ impl GitHubClient {
             &serde_yaml::to_string(config)?,
             "parsed security configuration",
         )?;
-        let (plan, unmanaged, _) = self.plan_actions_policy(&config).await?;
+        let (plan, unmanaged, _, _) = self.plan_actions_policy(&config).await?;
         let drift = !plan.is_empty() || !unmanaged.is_empty();
         for warning in unmanaged {
             println!("{warning}");
@@ -1795,15 +2062,19 @@ impl GitHubClient {
         }
         if let Some(desired) = file.actions.as_ref().and_then(|a| a.approval_policy) {
             let result = async {
-                let mut inventory: Vec<AdmissionRepo> = self
-                    .get_all(&format!(
+                let mut inventory: Vec<AdmissionRepo> = if let Some(inventory) = supplied_inventory
+                {
+                    inventory.to_vec()
+                } else {
+                    self.get_all(&format!(
                         "{}/orgs/{}/repos?type=all&per_page=100",
                         self.api_url, self.org
                     ))
-                    .await?;
+                    .await?
+                };
                 self.complete_public_inventory(&mut inventory).await?;
                 let configured = self.configured_repository_ids(file, &inventory).await?;
-                self.public_fork_approval_plan(file, &inventory, desired, &configured)
+                self.public_fork_approval_plan(file, &inventory, desired, &configured, None)
                     .await
             }
             .await;
@@ -1896,6 +2167,7 @@ impl GitHubClient {
         live: &Config,
         file: Option<&Config>,
         unread: &mut Vec<String>,
+        archive_observations: &std::collections::BTreeMap<String, Option<bool>>,
     ) -> AppResult<Option<Config>> {
         let Some(mut file) = file.cloned() else {
             return Ok(None);
@@ -1976,6 +2248,14 @@ impl GitHubClient {
                     .is_some_and(|full| full.eq_ignore_ascii_case(full_name))
             {
                 return Err(AppError::GitHubApi(format!("Repo {name}: canonical identity changed during export; refusing to transfer security intent")));
+            }
+            let alias_archive = reconcile_archive(
+                canonical,
+                archived(&state, &name)?,
+                archived(&current, canonical)?,
+            )?;
+            if let Some(known) = archive_observations.get(&canonical.to_ascii_lowercase()) {
+                reconcile_archive(canonical, *known, alias_archive)?;
             }
             reconcile_visibility(
                 canonical,
@@ -2275,7 +2555,7 @@ mod tests {
     async fn omitted_security_blocks_make_no_security_requests() {
         let server = Server::new_async().await;
         let config = Config::from_yaml_str("org: o\n", "test").expect("config");
-        let (plan, unmanaged, _admission) = client(&server)
+        let (plan, unmanaged, _admission, _observed) = client(&server)
             .plan_actions_policy(&config)
             .await
             .expect("plan");
@@ -2310,7 +2590,7 @@ mod tests {
         ]})).await;
         let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true})).await;
         let config = Config::from_yaml_str(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"), "test").expect("config");
-        let (plan, unmanaged, _admission) = client(&server)
+        let (plan, unmanaged, _admission, _observed) = client(&server)
             .plan_actions_policy(&config)
             .await
             .expect("plan");
@@ -2329,7 +2609,7 @@ mod tests {
         assert!(unmanaged[0].contains("vendor-new") && unmanaged[0].contains("true"));
         // No write mock exists: planning and dry-run must stay entirely read-only.
         client(&server)
-            .apply_actions_policy((plan, unmanaged, _admission), true)
+            .apply_actions_policy((plan, unmanaged, _admission, _observed), true)
             .await
             .expect("dry run");
     }
@@ -2534,7 +2814,7 @@ mod tests {
         .await;
         let config = file(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"));
         let path = config.path().to_str().expect("path");
-        let (plan, unmanaged, _admission) = client(&server)
+        let (plan, unmanaged, _admission, _observed) = client(&server)
             .plan_actions_policy(&Config::from_file_with_defaults(path, None).expect("config"))
             .await
             .expect("matching plan");
@@ -2645,7 +2925,7 @@ mod partial_repo_tests {
             "test",
         )
         .expect("partial settings");
-        let (plan, unmanaged, _admission) =
+        let (plan, unmanaged, _admission, _observed) =
             client.plan_actions_policy(&config).await.expect("plan");
         assert!(unmanaged.is_empty());
         assert_eq!(plan.len(), 1);
@@ -2757,7 +3037,7 @@ mod inventory_tests {
         let mut client = GitHubClient::new("test-token", "o");
         client.api_url = server.url();
         let config = Config::from_yaml_str("org: o\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [second, first]}\n", "test").expect("config");
-        let (plan, _, _) = client
+        let (plan, _, _, _) = client
             .plan_actions_policy(&config)
             .await
             .expect("complete inventory");
@@ -2864,7 +3144,7 @@ mod review_regressions {
                 config.repos[0].settings.is_empty(),
                 "generic writes must not repeat policy"
             );
-            let (plan, _, _) = client(&server)
+            let (plan, _, _, _) = client(&server)
                 .plan_actions_policy(&config)
                 .await
                 .expect("same planner");
@@ -2907,7 +3187,7 @@ mod review_regressions {
                     .to_string()
                     .contains("live organization policy"));
             } else {
-                let (plan, _, _) = result.expect("tightening does not read org policy");
+                let (plan, _, _, _) = result.expect("tightening does not read org policy");
                 assert!(
                     plan.iter().all(|change| !change.url.contains("/orgs/")),
                     "omitted organization policy is never written"
@@ -3730,7 +4010,12 @@ mod review_regressions {
         let declared = Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [old, new]}}\nrepos:\n- name: old\n  settings: {name: new}\n  actions: {default_workflow_permissions: read}\n", "file").expect("declared");
         let mut unread = Vec::new();
         let canonical = client(&server)
-            .canonicalize_export_policy(&live, Some(&declared), &mut unread)
+            .canonicalize_export_policy(
+                &live,
+                Some(&declared),
+                &mut unread,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .expect("resolve")
             .expect("file");
@@ -3755,7 +4040,12 @@ mod review_regressions {
         second.name = "new".into();
         conflicting.repos.push(second);
         assert!(client(&server)
-            .canonicalize_export_policy(&live, Some(&conflicting), &mut unread)
+            .canonicalize_export_policy(
+                &live,
+                Some(&conflicting),
+                &mut unread,
+                &std::collections::BTreeMap::new()
+            )
             .await
             .expect_err("ambiguous intent")
             .to_string()
@@ -3772,7 +4062,12 @@ mod review_regressions {
         )
         .expect("foreign");
         assert!(client(&server)
-            .canonicalize_export_policy(&live, Some(&foreign), &mut unread)
+            .canonicalize_export_policy(
+                &live,
+                Some(&foreign),
+                &mut unread,
+                &std::collections::BTreeMap::new()
+            )
             .await
             .expect_err("foreign organization")
             .to_string()
@@ -3800,7 +4095,7 @@ mod review_regressions {
     }
 
     #[tokio::test]
-    async fn publication_rejects_transferred_ownership_but_skips_a_repo_that_stays_archived() {
+    async fn publication_archive_exemptions_require_verified_ownership() {
         for archived_state in [false, true] {
             let mut server = mockito::Server::new_async().await;
             let _repo = get(&mut server, "/repos/o/r", json!({"id":7,"name":"r","full_name":"other/r","private":true,"archived":archived_state})).await;
@@ -3810,14 +4105,10 @@ mod review_regressions {
             )
             .expect("config");
             let result = client(&server).plan_actions_policy(&config).await;
-            if archived_state {
-                assert!(result.expect("sync skips this repo").0.is_empty());
-            } else {
-                assert!(result
-                    .expect_err("wrong owner")
-                    .to_string()
-                    .contains("ownership by o"));
-            }
+            assert!(result
+                .expect_err("wrong owner cannot establish an archive exemption")
+                .to_string()
+                .contains("ownership by o"));
         }
     }
 
@@ -4223,6 +4514,375 @@ mod review_regressions {
                     .expect("policy after unarchive");
             }
             written.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn contradictory_archive_observations_never_exempt_publication_in_any_operation() {
+        for (inventory_archive, detail_archive) in [(true, false), (false, true)] {
+            for alias in [false, true] {
+                for operation in ["plan", "security", "apply", "dry-run", "diff", "export"] {
+                    let mut server = mockito::Server::new_async().await;
+                    let fixture =
+                        export_fixture_visibility(&mut server, "r", inventory_archive, "private")
+                            .await;
+                    fixture[5].remove_async().await;
+                    let detail = json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":detail_archive});
+                    let _canonical = server
+                        .mock("GET", "/repos/o/r")
+                        .with_body(detail.to_string())
+                        .create_async()
+                        .await;
+                    let _alias = server
+                        .mock("GET", "/repos/o/old")
+                        .with_body(detail.to_string())
+                        .create_async()
+                        .await;
+                    let _inventory = get(&mut server, "/orgs/o/repos?type=all&per_page=100", json!([{"id":7,"name":"r","private":true,"visibility":"private","archived":inventory_archive}])).await;
+                    let _public = get(
+                        &mut server,
+                        "/orgs/o/repos?type=public&per_page=100",
+                        json!([]),
+                    )
+                    .await;
+                    let patches = server
+                        .mock("PATCH", mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let puts = server
+                        .mock("PUT", mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let original = format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}}\nrepos:\n- name: {}\n  settings: {{visibility: public}}\n", if alias {"old"} else {"r"});
+                    let saved = file(&original);
+                    let path = saved.path().to_str().expect("path");
+                    let config = Config::from_file_with_defaults(path, None).expect("config");
+                    let c = client(&server);
+                    let error = match operation {
+                        "plan" => c.plan_actions_policy(&config).await.expect_err("conflict"),
+                        "security" => c.diff_security_config(&config).await.expect_err("conflict"),
+                        "apply" | "dry-run" => client(&server)
+                            .sync(path, operation == "dry-run")
+                            .await
+                            .expect_err("conflict"),
+                        "diff" => c.diff(path).await.expect_err("conflict"),
+                        _ => c
+                            .generate_config_and_write(path, false)
+                            .await
+                            .expect_err("conflict"),
+                    };
+                    assert!(
+                        error.to_string().contains("archive"),
+                        "{operation}, alias={alias}, {inventory_archive}/{detail_archive}: {error}"
+                    );
+                    assert_eq!(std::fs::read_to_string(path).expect("file"), original);
+                    patches.assert_async().await;
+                    puts.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_or_malformed_archive_evidence_cannot_authorize_publication() {
+        for source in ["inventory", "detail", "both"] {
+            for value in [None, Some(json!(null)), Some(json!("true")), Some(json!(1))] {
+                let mut server = mockito::Server::new_async().await;
+                let mut row = json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false});
+                let mut detail = row.clone();
+                for target in
+                    [&mut row, &mut detail]
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, target)| {
+                            ((source == "both")
+                                || (index == 0 && source == "inventory")
+                                || (index == 1 && source == "detail"))
+                                .then_some(target)
+                        })
+                {
+                    match &value {
+                        Some(value) => {
+                            target["archived"] = value.clone();
+                        }
+                        None => {
+                            target.as_object_mut().expect("row").remove("archived");
+                        }
+                    }
+                }
+                let _inventory = server
+                    .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                    .with_body(json!([row]).to_string())
+                    .create_async()
+                    .await;
+                let _public = get(
+                    &mut server,
+                    "/orgs/o/repos?type=public&per_page=100",
+                    json!([]),
+                )
+                .await;
+                let _detail = server
+                    .mock("GET", "/repos/o/r")
+                    .with_body(detail.to_string())
+                    .create_async()
+                    .await;
+                let _admission = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/self-hosted-runners",
+                    json!({"enabled_repositories":"none"}),
+                )
+                .await;
+                let config=Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: r\n  settings: {visibility: public}\n","config").expect("config");
+                let result = client(&server).plan_actions_policy(&config).await;
+                // A single omitted field can be completed by the other authenticated observation;
+                // publication still fails the effective-approval staging guard.
+                let error = result.expect_err("publication cannot bypass approval");
+                if value.is_none() && source != "both" {
+                    assert!(
+                        error.to_string().contains("effective fork"),
+                        "{source}: {error}"
+                    );
+                }
+                if value.is_some() || source == "both" {
+                    assert!(
+                        error.to_string().contains("archiv")
+                            || error.to_string().contains("invalid type"),
+                        "{source}, {value:?}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_apply_archive_disagreement_or_unknown_cannot_publish_after_an_exemption() {
+        for fresh in [Some(false), None] {
+            let mut server = mockito::Server::new_async().await;
+            let _inventory = get(
+                &mut server,
+                "/orgs/o/repos?type=all&per_page=100",
+                json!([{"id":7,"name":"r","private":true,"visibility":"private","archived":true}]),
+            )
+            .await;
+            let _public = get(
+                &mut server,
+                "/orgs/o/repos?type=public&per_page=100",
+                json!([]),
+            )
+            .await;
+            let _first=server.mock("GET","/repos/o/r").with_body(r#"{"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":true}"#).expect(1).create_async().await;
+            let mut current =
+                json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private"});
+            if let Some(value) = fresh {
+                current["archived"] = json!(value);
+            }
+            let _fresh = server
+                .mock("GET", "/repos/o/r")
+                .with_body(current.to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let _org=get(&mut server,"/orgs/o/actions/permissions/workflow",json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _approval = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let writes = server
+                .mock("PATCH", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved=file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: r\n  settings: {visibility: public}\n");
+            let error = client(&server)
+                .sync(saved.path().to_str().expect("path"), false)
+                .await
+                .expect_err("fresh archive is not the exempted state");
+            assert!(error.to_string().contains("archive"), "{fresh:?}: {error}");
+            writes.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn archive_fallback_identity_cannot_exempt_a_public_repository() {
+        for detail in [
+            json!({"id":99,"name":"r","full_name":"o/r"}),
+            json!({"id":7,"name":"other","full_name":"o/other"}),
+            json!({"id":7,"name":"r","full_name":"elsewhere/r"}),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let row = json!({"id":7,"name":"r","private":false,"visibility":"public"});
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+                .with_body(json!([row.clone()]).to_string())
+                .create_async()
+                .await;
+            let _public = server
+                .mock("GET", "/orgs/o/repos?type=public&per_page=100")
+                .match_header("authorization", mockito::Matcher::Missing)
+                .with_body(json!([row]).to_string())
+                .create_async()
+                .await;
+            let mut detail = detail;
+            detail["private"] = json!(false);
+            detail["visibility"] = json!("public");
+            detail["archived"] = json!(true);
+            let detail_mock = server
+                .mock("GET", "/repos/o/r")
+                .with_body(detail.to_string())
+                .create_async()
+                .await;
+            let _approval = get(
+                &mut server,
+                "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                json!({"approval_policy":"all_external_contributors"}),
+            )
+            .await;
+            let config=Config::from_yaml_str("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\n","config").expect("config");
+            let error = client(&server)
+                .plan_actions_policy(&config)
+                .await
+                .expect_err("another identity cannot prove archive exemption");
+            assert!(!error.to_string().contains("501"), "{error}");
+            detail_mock.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_only_export_and_diff_reuse_the_import_archive_observation() {
+        let mut server = mockito::Server::new_async().await;
+        let fixture = export_fixture_visibility(&mut server, "r", false, "public").await;
+        fixture[2].remove_async().await;
+        let row = json!({"id":7,"name":"r","private":false,"visibility":"public"});
+        let _initial = server
+            .mock("GET", "/orgs/o/repos?per_page=100")
+            .with_body(json!([row]).to_string())
+            .create_async()
+            .await;
+        let unexpected = server
+            .mock("GET", "/orgs/o/repos?type=all&per_page=100")
+            .with_body(
+                r#"[{"id":7,"name":"r","private":false,"visibility":"public","archived":true}]"#,
+            )
+            .expect(0)
+            .create_async()
+            .await;
+        let _public = get(
+            &mut server,
+            "/orgs/o/repos?type=public&per_page=100",
+            json!([{"id":7,"name":"r","private":false,"visibility":"public","archived":false}]),
+        )
+        .await;
+        let _approval = get(
+            &mut server,
+            "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+            json!({"approval_policy":"all_external_contributors"}),
+        )
+        .await;
+        let effective = server
+            .mock(
+                "GET",
+                "/repos/o/r/actions/permissions/fork-pr-contributor-approval",
+            )
+            .with_body(json!({"approval_policy":"first_time_contributors"}).to_string())
+            .expect(3)
+            .create_async()
+            .await;
+        let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}\nrepos:\n- name: r\n");
+        let path = saved.path().to_str().expect("path");
+        let cfg = Config::from_file_with_defaults(path, None).expect("config");
+        let state = client(&server)
+            .generate_unfiltered_config_from_org(Some(&cfg))
+            .await
+            .expect("import");
+        assert!(state
+            .unread
+            .iter()
+            .any(|value| value.contains("effective public fork-PR approval differs")));
+        assert_eq!(state.archive_observations.get("r"), Some(&Some(false)));
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("retain approval intent");
+        assert!(client(&server)
+            .diff(path)
+            .await
+            .expect("effective approval remains drift"));
+        unexpected.assert_async().await;
+        effective.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn export_refuses_archive_disagreement_between_import_and_alias_resolution() {
+        let mut server = mockito::Server::new_async().await;
+        let fixture = export_fixture_visibility(&mut server, "new", false, "public").await;
+        fixture[4].remove_async().await;
+        let first = server.mock("GET","/repos/o/new").with_body(r#"{"id":7,"name":"new","full_name":"o/new","private":false,"visibility":"public","archived":false}"#).expect(1).create_async().await;
+        let later = server.mock("GET","/repos/o/new").with_body(r#"{"id":7,"name":"new","full_name":"o/new","private":false,"visibility":"public","archived":true}"#).expect(1).create_async().await;
+        let _alias = get(&mut server,"/repos/o/old",json!({"id":7,"name":"new","full_name":"o/new","private":false,"visibility":"public","archived":true})).await;
+        let original = "org: o\nrepos:\n- name: old\n  settings: {archived: false}\n  actions: {default_workflow_permissions: write}\n";
+        let saved = file(original);
+        let path = saved.path().to_str().expect("path");
+        let error = client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect_err("archive observations disagree");
+        assert!(error.to_string().contains("archive"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).expect("original"), original);
+        first.assert_async().await;
+        later.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn only_verified_inactive_publication_is_exempt_and_archive_at_end_does_not_exempt() {
+        for active in [false, true] {
+            for target in ["", ", archived: true", ", archived: false"] {
+                let mut server = mockito::Server::new_async().await;
+                let row = json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":!active});
+                let _inventory = get(
+                    &mut server,
+                    "/orgs/o/repos?type=all&per_page=100",
+                    json!([row.clone()]),
+                )
+                .await;
+                let _detail = get(&mut server, "/repos/o/r", row).await;
+                let _public = get(
+                    &mut server,
+                    "/orgs/o/repos?type=public&per_page=100",
+                    json!([]),
+                )
+                .await;
+                let _admission = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/self-hosted-runners",
+                    json!({"enabled_repositories":"none"}),
+                )
+                .await;
+                let _defaults=get(&mut server,"/orgs/o/actions/permissions/workflow",json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                let _approval = get(
+                    &mut server,
+                    "/orgs/o/actions/permissions/fork-pr-contributor-approval",
+                    json!({"approval_policy":"all_external_contributors"}),
+                )
+                .await;
+                let config=Config::from_yaml_str(&format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, approval_policy: all_external_contributors}}\nrepos:\n- name: r\n  settings: {{visibility: public{target}}}\n"),"config").expect("config");
+                let result = client(&server).plan_actions_policy(&config).await;
+                let remains_inactive = !active && target != ", archived: false";
+                assert_eq!(
+                    result.is_ok(),
+                    remains_inactive,
+                    "active={active}, {target}: {result:?}"
+                );
+                if let Err(error) = result {
+                    assert!(
+                        error.to_string().contains("effective fork-PR approval"),
+                        "{error}"
+                    );
+                }
+            }
         }
     }
 
@@ -6968,7 +7628,7 @@ mod review_regressions {
 
     #[tokio::test]
     async fn mismatching_inventory_and_detail_never_precede_a_permission_increase() {
-        for (private, visibility, valid_public) in [
+        for (private, visibility, _valid_public) in [
             (false, "public", true),
             (false, "private", false),
             (true, "public", false),
@@ -7001,7 +7661,7 @@ mod review_regressions {
                     let patch = server
                         .mock("PATCH", "/repos/o/r")
                         .with_status(403)
-                        .expect(usize::from(!org && valid_public))
+                        .expect(0)
                         .create_async()
                         .await;
                     let (organization, repository) = if org {
