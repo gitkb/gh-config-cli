@@ -304,18 +304,12 @@ pub(super) fn missing_security_scope(repo: &Repo) -> AppError {
 }
 
 impl GitHubClient {
-    pub(super) async fn read_declared_actions_settings(
+    pub(super) async fn verify_action_pattern_support(
         &self,
         repo: &Repo,
         public: bool,
-        purpose: ActionsSettingsRead,
-    ) -> AppResult<RepoSettings> {
-        let target_public = if purpose == ActionsSettingsRead::BeforeApply {
-            requested_visibility(repo)?.map_or(public, |visibility| visibility == "public")
-        } else {
-            public
-        };
-        if repo.settings.contains_key("patterns_allowed") && !target_public {
+    ) -> AppResult<()> {
+        if repo.settings.contains_key("patterns_allowed") && !public {
             // A matching value alone does not prove enforcement: GitHub ignores private
             // repository patterns outside Enterprise, including after a visibility PATCH.
             let organization = self.actions_value(&format!("/orgs/{}", self.org)).await?;
@@ -329,6 +323,22 @@ impl GitHubClient {
                 return Err(AppError::GitHubApi(format!("Repo {}: patterns_allowed on nonpublic repositories requires a verified Enterprise organization plan; GitHub App credentials need Organization plan read permission", repo.name)));
             }
         }
+        Ok(())
+    }
+
+    pub(super) async fn read_declared_actions_settings(
+        &self,
+        repo: &Repo,
+        public: bool,
+        purpose: ActionsSettingsRead,
+    ) -> AppResult<RepoSettings> {
+        let target_public = if purpose == ActionsSettingsRead::BeforeApply {
+            requested_visibility(repo)?.map_or(public, |visibility| visibility == "public")
+        } else {
+            public
+        };
+        self.verify_action_pattern_support(repo, target_public)
+            .await?;
         let mut endpoints = std::collections::BTreeMap::<&str, Vec<&str>>::new();
         let mut settings = RepoSettings::new();
         for (key, endpoint) in ACTIONS_SETTING_FIELDS {
@@ -5991,6 +6001,228 @@ mod review_regressions {
                 !matches!(outcome, "matching" | "reordered"),
                 "{outcome}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn pattern_support_is_checked_before_creation_and_unarchive_including_dry_run() {
+        for lifecycle in ["create", "unarchive"] {
+            for plan_name in ["enterprise", "team", "unknown"] {
+                for dry_run in [false, true] {
+                    let mut server = mockito::Server::new_async().await;
+                    let fixture =
+                        export_fixture_visibility(&mut server, "r", true, "private").await;
+                    fixture.last().expect("plan").remove_async().await;
+                    let create = lifecycle == "create";
+                    let mut metadata = Vec::new();
+                    if create {
+                        fixture[5].remove_async().await;
+                        metadata.push(
+                            server
+                                .mock("GET", "/repos/o/r")
+                                .with_status(404)
+                                .expect(1)
+                                .create_async()
+                                .await,
+                        );
+                        metadata.push(server.mock("GET", "/repos/o/r").with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}).to_string()).expect(usize::from(plan_name == "enterprise" && !dry_run)).create_async().await);
+                    }
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let observed = Arc::clone(&events);
+                    let supported = plan_name == "enterprise";
+                    let plan = server.mock("GET", "/orgs/o").with_body(json!({"id":1,"login":"o","type":"Organization","plan":{"name":plan_name}}).to_string()).with_body_from_request(move |_| {
+                        observed.lock().expect("events").push("plan");
+                        json!({"id":1,"login":"o","type":"Organization","plan":{"name":plan_name}}).to_string().into_bytes()
+                    }).expect(if create && supported && !dry_run {2} else {1}).create_async().await;
+                    let _root = get(
+                        &mut server,
+                        "/repos/o/r/actions/permissions",
+                        json!({"enabled":true,"allowed_actions":"selected"}),
+                    )
+                    .await;
+                    let _selected = get(
+                        &mut server,
+                        "/repos/o/r/actions/permissions/selected-actions",
+                        json!({"patterns_allowed":["o/trusted@*"]}),
+                    )
+                    .await;
+                    let observed = Arc::clone(&events);
+                    let post = server
+                        .mock("POST", "/orgs/o/repos")
+                        .with_status(201)
+                        .with_body_from_request(move |_| {
+                            observed.lock().expect("events").push("create");
+                            Vec::new()
+                        })
+                        .expect(usize::from(create && supported && !dry_run))
+                        .create_async()
+                        .await;
+                    let observed = Arc::clone(&events);
+                    let patch = server
+                        .mock("PATCH", "/repos/o/r")
+                        .match_body(mockito::Matcher::Json(json!({"archived":false})))
+                        .with_status(204)
+                        .with_body_from_request(move |_| {
+                            observed.lock().expect("events").push("unarchive");
+                            Vec::new()
+                        })
+                        .expect(usize::from(!create && supported && !dry_run))
+                        .create_async()
+                        .await;
+                    let puts = server
+                        .mock("PUT", mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let archive = if create { "" } else { "archived: false, " };
+                    let saved = file(&format!("org: o\nrepos:\n- name: r\n  visibility: private\n  settings: {{{archive}allowed_actions: selected, patterns_allowed: ['o/trusted@*']}}\n"));
+                    let result = client(&server)
+                        .sync(saved.path().to_str().expect("path"), dry_run)
+                        .await;
+                    assert_eq!(
+                        result.is_ok(),
+                        supported,
+                        "{lifecycle}, {plan_name}, dry_run={dry_run}: {result:?}"
+                    );
+                    assert_eq!(
+                        *events.lock().expect("events"),
+                        if !supported || dry_run {
+                            vec!["plan"]
+                        } else if create {
+                            vec!["plan", "create", "plan"]
+                        } else {
+                            vec!["plan", "unarchive"]
+                        }
+                    );
+                    plan.assert_async().await;
+                    post.assert_async().await;
+                    patch.assert_async().await;
+                    puts.assert_async().await;
+                    for mock in metadata {
+                        mock.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_creation_with_nonpublic_pattern_target_is_rejected_before_post() {
+        for dry_run in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let _missing = server
+                .mock("GET", "/repos/o/r")
+                .with_status(404)
+                .create_async()
+                .await;
+            let _plan = get(
+                &mut server,
+                "/orgs/o",
+                json!({"id":1,"login":"o","type":"Organization","plan":{"name":"team"}}),
+            )
+            .await;
+            let _admission = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"none"}),
+            )
+            .await;
+            let writes = server
+                .mock("POST", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file("org: o\nrepos:\n- name: r\n  visibility: public\n  settings: {visibility: private, allowed_actions: selected, patterns_allowed: ['o/trusted@*']}\n");
+            let error = client(&server)
+                .sync(saved.path().to_str().expect("path"), dry_run)
+                .await
+                .expect_err("effective nonpublic target needs Enterprise before creation");
+            assert!(error.to_string().contains("verified Enterprise"), "{error}");
+            writes.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unarchive_reuses_one_validated_access_observation_and_failure_leaves_it_archived() {
+        for outcome in ["matching", "narrowing", "refused", "invalid"] {
+            for dry_run in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let fixture = export_fixture_visibility(&mut server, "r", true, "private").await;
+                fixture[0].remove_async().await;
+                fixture[1].remove_async().await;
+                let _org = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":false})).await;
+                let _inventory = get(
+                    &mut server,
+                    "/orgs/o/repos?type=all&per_page=100",
+                    json!([{"id":7,"name":"r","private":true,"archived":true}]),
+                )
+                .await;
+                let success = matches!(outcome, "matching" | "narrowing");
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let observed = Arc::clone(&events);
+                let access = server.mock("GET", "/repos/o/r/actions/permissions/access").with_status(if outcome == "refused" {500} else {200}).with_body_from_request(move |_| {
+                    observed.lock().expect("events").push("read");
+                    json!({"access_level":match outcome {"matching"=>"none","narrowing"=>"user",_=>"invalid"}}).to_string().into_bytes()
+                }).expect(1).create_async().await;
+                let observed = Arc::clone(&events);
+                let patch = server
+                    .mock("PATCH", "/repos/o/r")
+                    .match_body(mockito::Matcher::Json(json!({"archived":false})))
+                    .with_status(204)
+                    .with_body_from_request(move |_| {
+                        observed.lock().expect("events").push("unarchive");
+                        Vec::new()
+                    })
+                    .expect(usize::from(success && !dry_run))
+                    .create_async()
+                    .await;
+                let observed = Arc::clone(&events);
+                let restriction = server
+                    .mock("PUT", "/repos/o/r/actions/permissions/access")
+                    .match_body(mockito::Matcher::Json(json!({"access_level":"none"})))
+                    .with_status(204)
+                    .with_body_from_request(move |_| {
+                        observed.lock().expect("events").push("restriction");
+                        Vec::new()
+                    })
+                    .expect(usize::from(outcome == "narrowing" && !dry_run))
+                    .create_async()
+                    .await;
+                let observed = Arc::clone(&events);
+                let workflow = server
+                    .mock("PUT", "/repos/o/r/actions/permissions/workflow")
+                    .with_status(204)
+                    .with_body_from_request(move |_| {
+                        observed.lock().expect("events").push("workflow");
+                        Vec::new()
+                    })
+                    .expect(usize::from(success && !dry_run))
+                    .create_async()
+                    .await;
+                let saved = file("org: o\nrepos:\n- name: r\n  settings: {archived: false, access_level: none}\n  actions: {default_workflow_permissions: write}\n");
+                let result = client(&server)
+                    .sync(saved.path().to_str().expect("path"), dry_run)
+                    .await;
+                assert_eq!(
+                    result.is_ok(),
+                    success,
+                    "{outcome}, dry_run={dry_run}: {result:?}"
+                );
+                assert_eq!(
+                    *events.lock().expect("events"),
+                    if !success || dry_run {
+                        vec!["read"]
+                    } else if outcome == "narrowing" {
+                        vec!["read", "unarchive", "restriction", "workflow"]
+                    } else {
+                        vec!["read", "unarchive", "workflow"]
+                    }
+                );
+                access.assert_async().await;
+                patch.assert_async().await;
+                restriction.assert_async().await;
+                workflow.assert_async().await;
+            }
         }
     }
 

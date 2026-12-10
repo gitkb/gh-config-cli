@@ -581,6 +581,8 @@ impl GitHubClient {
         if !matches!(visibility, "public" | "private" | "internal") {
             return Err(AppError::Config(format!("Repo {} has an unsupported creation visibility", repo.name)));
         }
+        let target = actions::requested_visibility(repo)?.unwrap_or(visibility);
+        self.verify_action_pattern_support(repo, target == "public").await?;
         if dry_run {
             println!("[Dry Run] Would create {} repo {}/{}, then apply its settings", visibility, self.org, repo.name);
             return Ok(());
@@ -846,6 +848,26 @@ impl GitHubClient {
     /// PATCH (visibility included) comes before anything under it, such as the Actions access level.
     pub async fn update_repo_settings(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, dry_run: bool) -> AppResult<()> {
         actions::validate_actions_settings(repo)?;
+        let observed = self.observe_actions_before_update(repo, current, &only).await?;
+        self.update_repo_settings_observed(repo, current, only, &observed, dry_run).await
+    }
+
+    /// Read before activation, then reuse this operation-local observation during the settings write.
+    async fn observe_actions_before_update(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool) -> AppResult<RepoSettings> {
+        let mut managed = repo.clone();
+        managed.settings.retain(|key, _| only(key));
+        if managed.settings.contains_key("allowed_actions") {
+            // GitHub requires enabled in this endpoint's PUT even if only the mode changes.
+            managed.settings.entry("enabled".into()).or_insert(serde_yaml::Value::Bool(false));
+        }
+        if !actions::has_actions_settings(&managed) { return Ok(RepoSettings::new()); }
+        let privacy = actions::detail_visibility(&repo.name, current)?;
+        self.read_declared_actions_settings(&managed,
+            privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply).await
+    }
+
+    async fn update_repo_settings_observed(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, observed: &RepoSettings, dry_run: bool) -> AppResult<()> {
+        actions::validate_actions_settings(repo)?;
         let mut normalized_desired = repo.settings.clone();
         if let Some(patterns) = normalized_desired.get_mut("patterns_allowed") {
             *patterns = actions::checked_actions_setting(&repo.name, "patterns_allowed", patterns)?;
@@ -853,18 +875,8 @@ impl GitHubClient {
         let desired = &normalized_desired;
         let mapping = crate::api_mapping::repo_settings();
         let mut authoritative = current.clone();
-        let mut managed = repo.clone();
-        managed.settings.retain(|key, _| only(key));
-        if managed.settings.contains_key("allowed_actions") {
-            // GitHub requires enabled in this endpoint's PUT even if only the mode changes.
-            managed.settings.entry("enabled".into()).or_insert(serde_yaml::Value::Bool(false));
-        }
-        if actions::has_actions_settings(&managed) {
-            let privacy = actions::detail_visibility(&repo.name, current)?;
-            for (key, _) in ACTIONS_SETTING_FIELDS {authoritative.remove(key);}
-            authoritative.extend(self.read_declared_actions_settings(&managed,
-                privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply).await?);
-        }
+        for (key, _) in ACTIONS_SETTING_FIELDS {authoritative.remove(key);}
+        authoritative.extend(observed.clone());
         let current = &authoritative;
 
         // --- Optimization suggestion (Apply after fixing URL): ---
@@ -1653,23 +1665,26 @@ impl GitHubClient {
                     self.get_repo_settings(&repo.name).await?
                 }
             };
-            // The settings updater reads declared Actions controls once, using the live mode and visibility.
             actions::detail_visibility(&repo.name, &current)?;
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
-            match (archived(&current, &repo.name)? == Some(true), archived(&repo.settings, &repo.name)?) {
-                (true, Some(false)) => self.set_archived(&repo.name, false, dry_run).await?,
-                (true, desired) => {
-                    let hint = if desired.is_none() { format!(" Set `{ARCHIVED}: false` to unarchive it.") } else { String::new() };
-                    info!("Skipping {}/{}: it is archived, so its settings and webhook are left as they are.{}", self.org, repo.name, hint);
-                    continue;
-                }
-                (false, Some(true)) => to_archive.push(repo.name.as_str()),
-                (false, _) => {}
+            let is_archived = archived(&current, &repo.name)? == Some(true);
+            let archive_target = archived(&repo.settings, &repo.name)?;
+            if is_archived && archive_target != Some(false) {
+                let hint = if archive_target.is_none() { format!(" Set `{ARCHIVED}: false` to unarchive it.") } else { String::new() };
+                info!("Skipping {}/{}: it is archived, so its settings and webhook are left as they are.{}", self.org, repo.name, hint);
+                continue;
+            }
+            let settings_filter = |k: &str| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL);
+            let observed = self.observe_actions_before_update(repo, &current, settings_filter).await?;
+            if is_archived {
+                self.set_archived(&repo.name, false, dry_run).await?;
+            } else if archive_target == Some(true) {
+                to_archive.push(repo.name.as_str());
             }
             self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, dry_run).await?;
             // Auto-merge goes on only after the ruleset that gates it, so a failed ruleset write never leaves PRs
             // merging with no checks. A public repo's `access_level: none` has nothing to write.
-            self.update_repo_settings(repo, &current, |k| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL), dry_run).await?;
+            self.update_repo_settings_observed(repo, &current, settings_filter, &observed, dry_run).await?;
             self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, dry_run).await?;
             if let Some(webhook) = repo.webhook.as_ref() {
                 self.manage_webhooks(&repo.name, webhook, dry_run).await?;
