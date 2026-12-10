@@ -6265,6 +6265,181 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn access_validation_uses_private_flag_when_visibility_is_omitted_before_activation() {
+        for archived in [false, true] {
+            for level in ["none", "organization", "user", "enterprise"] {
+                for dry_run in [false, true] {
+                    let mut server = mockito::Server::new_async().await;
+                    let _repo = server.mock("GET", "/repos/o/r").with_body(json!({"id":7,"name":"r","full_name":"o/r","private":false,"archived":archived}).to_string()).create_async().await;
+                    let reads = server
+                        .mock("GET", "/repos/o/r/actions/permissions/access")
+                        .with_status(404)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let patch = server
+                        .mock("PATCH", "/repos/o/r")
+                        .match_body(mockito::Matcher::Json(json!({"archived":false})))
+                        .with_status(204)
+                        .expect(usize::from(level == "none" && archived && !dry_run))
+                        .create_async()
+                        .await;
+                    let sharing = server
+                        .mock("PUT", "/repos/o/r/actions/permissions/access")
+                        .with_status(403)
+                        .expect(0)
+                        .create_async()
+                        .await;
+                    let saved = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{archived: false, access_level: {level}}}\n"));
+                    let result = client(&server)
+                        .sync(saved.path().to_str().expect("path"), dry_run)
+                        .await;
+                    assert_eq!(
+                        result.is_ok(),
+                        level == "none",
+                        "archived={archived}, {level}, dry_run={dry_run}: {result:?}"
+                    );
+                    if let Err(error) = result {
+                        assert!(error.to_string().contains("public"), "{error}");
+                    }
+                    reads.assert_async().await;
+                    patch.assert_async().await;
+                    sharing.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn omitted_visibility_still_allows_explicit_narrowing_before_workflow_sharing() {
+        for target in [
+            "visibility: private",
+            "private: true",
+            "visibility: internal",
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let _repo = server
+                .mock("GET", "/repos/o/r")
+                .with_body(
+                    r#"{"id":7,"name":"r","full_name":"o/r","private":false,"archived":true}"#,
+                )
+                .create_async()
+                .await;
+            let reads = server
+                .mock("GET", "/repos/o/r/actions/permissions/access")
+                .with_status(404)
+                .expect(0)
+                .create_async()
+                .await;
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observed = Arc::clone(&events);
+            let unarchive = server
+                .mock("PATCH", "/repos/o/r")
+                .match_body(mockito::Matcher::Json(json!({"archived":false})))
+                .with_status(204)
+                .with_body_from_request(move |_| {
+                    observed.lock().expect("events").push("unarchive");
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let desired = match target {
+                "private: true" => json!({"private":true}),
+                "visibility: internal" => json!({"visibility":"internal"}),
+                _ => json!({"visibility":"private"}),
+            };
+            let observed = Arc::clone(&events);
+            let visibility = server
+                .mock("PATCH", "/repos/o/r")
+                .match_body(mockito::Matcher::Json(desired))
+                .with_status(204)
+                .with_body_from_request(move |_| {
+                    observed.lock().expect("events").push("visibility");
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let observed = Arc::clone(&events);
+            let sharing = server
+                .mock("PUT", "/repos/o/r/actions/permissions/access")
+                .match_body(mockito::Matcher::Json(
+                    json!({"access_level":"organization"}),
+                ))
+                .with_status(204)
+                .with_body_from_request(move |_| {
+                    observed.lock().expect("events").push("sharing");
+                    Vec::new()
+                })
+                .expect(1)
+                .create_async()
+                .await;
+            let saved = file(&format!("org: o\nrepos:\n- name: r\n  settings: {{archived: false, {target}, access_level: organization}}\n"));
+            client(&server)
+                .sync(saved.path().to_str().expect("path"), false)
+                .await
+                .expect("narrow before applying sharing");
+            assert_eq!(
+                *events.lock().expect("events"),
+                vec!["unarchive", "visibility", "sharing"]
+            );
+            for mock in [reads, unarchive, visibility, sharing] {
+                mock.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_or_malformed_visibility_cannot_activate_workflow_sharing() {
+        for state in [
+            json!({}),
+            json!({"private":"false"}),
+            json!({"private":null}),
+            json!({"private":false,"visibility":"private"}),
+        ] {
+            for dry_run in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let mut metadata = json!({"id":7,"name":"r","full_name":"o/r","archived":true});
+                metadata
+                    .as_object_mut()
+                    .expect("repo")
+                    .extend(state.as_object().expect("state").clone());
+                let _repo = server
+                    .mock("GET", "/repos/o/r")
+                    .with_body(metadata.to_string())
+                    .create_async()
+                    .await;
+                let reads = server
+                    .mock("GET", "/repos/o/r/actions/permissions/access")
+                    .with_status(200)
+                    .with_body(r#"{"access_level":"organization"}"#)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let patches = server
+                    .mock("PATCH", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let puts = server
+                    .mock("PUT", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let saved = file("org: o\nrepos:\n- name: r\n  settings: {archived: false, access_level: organization}\n");
+                client(&server)
+                    .sync(saved.path().to_str().expect("path"), dry_run)
+                    .await
+                    .expect_err("unverified visibility cannot activate sharing");
+                for mock in [reads, patches, puts] {
+                    mock.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn unarchive_reuses_one_validated_access_observation_and_failure_leaves_it_archived() {
         for outcome in ["matching", "narrowing", "refused", "invalid"] {
             for dry_run in [false, true] {

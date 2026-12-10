@@ -266,13 +266,17 @@ fn written_public(repo: &Repo) -> AppResult<Option<bool>> {
 
 /// Whether a repo is public once `sync` is done with it: what its settings write, else what it is now. That is
 /// GitHub's visibility (`current`) for a repo that exists, and the top-level `visibility` it is created with for
-/// one that doesn't (top-level `visibility` is used only to create). `None` only for a missing repo with no
-/// visibility, which `sync` refuses to create.
+/// one that doesn't (top-level `visibility` is used only to create). `None` when neither the configuration nor
+/// live metadata establishes visibility; that cannot authorize nonpublic workflow sharing.
 fn ends_public(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<Option<bool>> {
-    Ok(written_public(repo)?.or_else(|| match current {
-        Some(current) => Some(current.get("visibility").and_then(|v| v.as_str()) == Some("public")),
+    let live = match current {
+        Some(current) => {
+            let (private, visibility) = actions::detail_visibility(&repo.name, current)?;
+            visibility.map(|value| value == "public").or_else(|| private.map(|value| !value))
+        }
         None => repo.visibility.as_deref().map(|v| v == "public"),
-    }))
+    };
+    Ok(written_public(repo)?.or(live))
 }
 
 /// Whether an `access_level` asks for more than `none`, the only level a public repo can have.
@@ -281,11 +285,11 @@ fn grants_access(repo: &Repo) -> bool {
 }
 
 /// Refuses an `access_level` other than `none` on a repo that ends up public (`ends_public`): GitHub has no access
-/// level for public repos.
+/// level for public repos. Unresolved final visibility cannot authorize sharing either.
 fn check_access_level(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<()> {
-    if grants_access(repo) && ends_public(repo, current)? == Some(true) {
+    if grants_access(repo) && ends_public(repo, current)? != Some(false) {
         return Err(AppError::Config(format!(
-            "Repo {}: `{ACCESS_LEVEL}` other than `none` applies only to private repos, and it ends up public.",
+            "Repo {}: `{ACCESS_LEVEL}` other than `none` applies only to verified nonpublic repos; it ends up public or its visibility is unknown.",
             repo.name
         )));
     }
