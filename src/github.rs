@@ -1464,6 +1464,17 @@ impl GitHubClient {
                 return Err(AppError::GitHubApi(format!("Repo {name}: cannot verify live repository visibility for export/diff")));
             }
             let imported_id = repo.get("id").and_then(|value| value.as_u64()).or(detail_id);
+            if let Some(inventory) = admission_inventory.as_mut() {
+                actions::update_import_visibility(
+                    inventory,
+                    &name,
+                    imported_id,
+                    (
+                        visibility.as_deref().map(|v| v != "public"),
+                        visibility.as_deref(),
+                    ),
+                )?;
+            }
             repository_observations.insert(name.to_ascii_lowercase(), actions::ImportedRepositoryObservation { id: imported_id, archived: archive, private: visibility.as_deref().map(|v| v != "public"), visibility: visibility.clone() });
             let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             // Public repos have no access level: their workflows are open to everyone.

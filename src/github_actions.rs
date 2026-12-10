@@ -335,6 +335,34 @@ pub(super) fn update_import_archive(
     Ok(())
 }
 
+pub(super) fn update_import_visibility(
+    inventory: &mut [AdmissionRepo],
+    name: &str,
+    id: Option<u64>,
+    privacy: (Option<bool>, Option<&str>),
+) -> AppResult<()> {
+    let id = id.filter(|id| *id > 0).ok_or_else(|| {
+        AppError::GitHubApi(format!(
+            "Repo {name}: imported visibility has no positive identity"
+        ))
+    })?;
+    verified_inventory_identity(inventory, name, id)?;
+    let known = inventory
+        .iter_mut()
+        .find(|known| known.id == id)
+        .ok_or_else(|| {
+            AppError::GitHubApi(format!(
+                "Repo {name}: imported visibility is absent from inventory"
+            ))
+        })?;
+    known.visibility = reconcile_visibility(
+        name,
+        (Some(known.private), known.visibility.as_deref()),
+        privacy,
+    )?;
+    Ok(())
+}
+
 fn verified_inventory_identity<'a>(
     inventory: &'a [AdmissionRepo],
     name: &str,
@@ -1395,6 +1423,18 @@ impl GitHubClient {
                                 repo.name
                             ))
                         })?;
+                    if !state
+                        .get("full_name")
+                        .and_then(|value| value.as_str())
+                        .is_some_and(|full| {
+                            full.eq_ignore_ascii_case(&format!("{}/{name}", self.org))
+                        })
+                    {
+                        return Err(AppError::GitHubApi(format!(
+                            "Repo {}: publication metadata does not verify ownership by {}",
+                            repo.name, self.org
+                        )));
+                    }
                     self.verify_repository_detail_identity(name, Some(id), &state).map_err(|error| AppError::GitHubApi(format!("Repo {}: publication metadata does not verify identity or ownership by {}: {error}", repo.name, self.org)))?;
                     if !inventory.is_empty() {
                         verified_inventory_identity(&inventory, name, id)?;
@@ -4237,18 +4277,122 @@ mod review_regressions {
     #[tokio::test]
     async fn publication_archive_exemptions_require_verified_ownership() {
         for archived_state in [false, true] {
+            for owner in [
+                None,
+                Some(json!(null)),
+                Some(json!(7)),
+                Some(json!("other/r")),
+            ] {
+                for operation in ["plan", "security", "dry-run", "apply"] {
+                    let mut server = mockito::Server::new_async().await;
+                    let mut details =
+                        json!({"id":7,"name":"r","private":true,"archived":archived_state});
+                    if let Some(owner) = &owner {
+                        details["full_name"] = owner.clone();
+                    }
+                    let _repo = server
+                        .mock("GET", "/repos/o/r")
+                        .with_body(details.to_string())
+                        .create_async()
+                        .await;
+                    let mut writes = Vec::new();
+                    for method in ["PUT", "PATCH", "POST", "DELETE"] {
+                        writes.push(
+                            server
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let saved =
+                        file("org: o\nrepos:\n- name: r\n  settings: {visibility: public}\n");
+                    let path = saved.path().to_str().expect("path");
+                    let config = Config::from_file_with_defaults(path, None).expect("config");
+                    let mut api = client(&server);
+                    let error = match operation {
+                        "plan" => api
+                            .plan_actions_policy(&config)
+                            .await
+                            .expect_err("owner required")
+                            .to_string(),
+                        "security" => api
+                            .diff_security(path)
+                            .await
+                            .expect_err("owner required")
+                            .to_string(),
+                        _ => api
+                            .sync(path, operation == "dry-run")
+                            .await
+                            .expect_err("owner required")
+                            .to_string(),
+                    };
+                    assert!(error.contains("ownership by o"), "{operation}: {error}");
+                    for write in writes {
+                        write.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_runner_admission_reuses_imported_exact_visibility() {
+        for redundant_status in [200, 403] {
             let mut server = mockito::Server::new_async().await;
-            let _repo = get(&mut server, "/repos/o/r", json!({"id":7,"name":"r","full_name":"other/r","private":true,"archived":archived_state})).await;
-            let config = Config::from_yaml_str(
-                "org: o\nrepos:\n- name: r\n  settings: {visibility: public}\n",
-                "config",
+            let fixtures = export_fixture_visibility(&mut server, "r", false, "private").await;
+            fixtures[3].remove_async().await;
+            fixtures[5].remove_async().await;
+            let _inventory = server
+                .mock("GET", "/orgs/o/repos?per_page=100")
+                .with_body(json!([{"id":7,"name":"r","private":true,"archived":false}]).to_string())
+                .create_async()
+                .await;
+            let initial = server.mock("GET", "/repos/o/r")
+                .with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}).to_string())
+                .expect(1).create_async().await;
+            let redundant = server
+                .mock("GET", "/repos/o/r")
+                .with_status(redundant_status)
+                .with_body(
+                    json!({"id":7,"name":"r","full_name":"o/r","private":true,"archived":false})
+                        .to_string(),
+                )
+                .expect(0)
+                .create_async()
+                .await;
+            let _mode = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners",
+                json!({"enabled_repositories":"selected"}),
             )
-            .expect("config");
-            let result = client(&server).plan_actions_policy(&config).await;
-            assert!(result
-                .expect_err("wrong owner cannot establish an archive exemption")
-                .to_string()
-                .contains("ownership by o"));
+            .await;
+            let _selected = get(
+                &mut server,
+                "/orgs/o/actions/permissions/self-hosted-runners/repositories?per_page=100",
+                json!({"total_count":1,"repositories":[{"id":7,"name":"r"}]}),
+            )
+            .await;
+            let mut writes = Vec::new();
+            for method in ["PUT", "PATCH", "POST", "DELETE"] {
+                writes.push(
+                    server
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let saved = file("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}}\nrepos:\n- name: r\n  visibility: private\n");
+            assert!(!client(&server)
+                .diff(saved.path().to_str().expect("path"))
+                .await
+                .expect("verified imported visibility matches"));
+            initial.assert_async().await;
+            redundant.assert_async().await;
+            for write in writes {
+                write.assert_async().await;
+            }
         }
     }
 
