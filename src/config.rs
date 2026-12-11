@@ -376,6 +376,38 @@ pub struct Config {
     pub default_labels: Vec<Label>,
 }
 
+/// Errors at credential-capable boundaries must not quote supplied values or
+/// unclassified names. Build context only from fixed schema keys.
+fn config_type_error_context(path: &serde_path_to_error::Path) -> Option<String> {
+    use serde_path_to_error::Segment;
+    let mut segments = path.iter();
+    let prefix = match segments.next()? {
+        Segment::Map { key } if key == "actions" => "actions".to_string(),
+        Segment::Map { key } if key == "repos" => {
+            let Segment::Seq { index } = segments.next()? else {
+                return None;
+            };
+            match segments.next()? {
+                Segment::Map { key } if key == "settings" => {
+                    return Some(format!("repos[{index}].settings: expected a mapping of repository setting names to values"));
+                }
+                Segment::Map { key } if key == "actions" => format!("repos[{index}].actions"),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(match segments.next() {
+        Some(Segment::Map { key }) if key == "default_workflow_permissions" => {
+            format!("{prefix}.default_workflow_permissions: expected read or write")
+        }
+        Some(Segment::Map { key }) if key == "can_approve_pull_request_reviews" => {
+            format!("{prefix}.can_approve_pull_request_reviews: expected true or false")
+        }
+        _ => format!("{prefix}: expected an Actions policy mapping with correctly typed fields (default_workflow_permissions: read or write; can_approve_pull_request_reviews: true or false)"),
+    })
+}
+
 impl Config {
     /// Loads config from main file, optionally merging with defaults.config.yaml if present.
     pub fn from_file_with_defaults(main_path: &str, defaults_path: Option<&str>) -> crate::error::AppResult<Self> {
@@ -398,15 +430,20 @@ impl Config {
     }
 
     fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
-        // Unknown or misplaced keys are refused, naming the file, where the key is and the keys allowed there.
+        // Refuse unknown/misplaced keys with file and schema context; credential-capable boundaries redact unclassified input.
         let mut config: Config = serde_path_to_error::deserialize(main_config)
-            .map_err(|e| crate::error::AppError::Config(format!("{main_path}: {}: {}", e.path(), e.inner())))?;
-        for repo in &mut config.repos {
+            .map_err(|e| {
+                crate::error::AppError::Config(match config_type_error_context(e.path()) {
+                    Some(context) => format!("{main_path}: {context}"),
+                    None => format!("{main_path}: {}: {}", e.path(), e.inner()),
+                })
+            })?;
+        for (index, repo) in config.repos.iter_mut().enumerate() {
             if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
             if repo.actions.is_none() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 let fields: BTreeMap<_, _> = ["default_workflow_permissions", "can_approve_pull_request_reviews"].into_iter().filter_map(|key| repo.settings.remove(key).map(|value| (key.to_string(), value))).collect();
                 repo.actions = Some(serde_yaml::from_value(serde_yaml::to_value(fields)?)
-                    .map_err(|e| crate::error::AppError::Config(format!("{main_path}: repo {}: invalid legacy workflow-token policy: {e}", repo.name)))?);
+                    .map_err(|_| crate::error::AppError::Config(format!("{main_path}: repos[{index}]: invalid legacy workflow-token policy; default_workflow_permissions must be read or write; can_approve_pull_request_reviews must be true or false")))?);
             }
         }
         for (i, repo) in config.repos.iter().enumerate() {
@@ -530,7 +567,7 @@ impl Config {
                     close.sort();
                     let hint: Vec<_> = close.iter().take(5).map(|k| format!("`{k}`")).collect();
                     let hint = if hint.is_empty() { String::new() } else { format!(" Did you mean {}?", hint.join(" or ")) };
-                    format!("unknown setting `{key}`.{hint}")
+                    format!("unknown setting (name redacted).{hint}")
                 }
             };
             return Err(crate::error::AppError::Config(format!(
@@ -761,9 +798,9 @@ allow_force_pushes: false
         let ok = load("{default_workflow_permissions: read, can_approve_pull_request_reviews: false}").unwrap();
         assert_eq!(ok.actions, Some(OrgActions { default_workflow_permissions: WorkflowPermissions::Read, can_approve_pull_request_reviews: false, approval_policy: None, self_hosted_runners: None }));
         for (actions, expected) in [
-            ("{default_workflow_permissions: admin, can_approve_pull_request_reviews: false}", "unknown variant `admin`"),
-            ("{default_workflow_permissions: read, can_approve_pull_request_reviews: false, can_approve: true}", "unknown field `can_approve`"),
-            ("{default_workflow_permissions: read}", "missing field `can_approve_pull_request_reviews`"),
+            ("{default_workflow_permissions: admin, can_approve_pull_request_reviews: false}", "default_workflow_permissions: expected read or write"),
+            ("{default_workflow_permissions: read, can_approve_pull_request_reviews: false, can_approve: true}", "expected an Actions policy mapping"),
+            ("{default_workflow_permissions: read}", "can_approve_pull_request_reviews: true or false"),
         ] {
             let err = load(actions).unwrap_err();
             assert!(err.contains("actions") && err.contains(expected), "{actions}: {err}");
@@ -859,10 +896,10 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn unknown_or_misplaced_keys_are_refused_naming_file_place_key_and_allowed_keys() {
+    fn unknown_or_misplaced_keys_are_refused_with_safe_context_and_allowed_keys() {
         for (yaml, place, key, allowed) in [
             // A typo under settings.
-            ("org: o\nrepos:\n- name: r\n  settings:\n    archive: true\n", "repos[0].settings", "`archive`", "`archived`"),
+            ("org: o\nrepos:\n- name: r\n  settings:\n    archive: true\n", "repos[0].settings", "unknown setting", "`archived`"),
             // `archived` belongs under settings, not on the repo.
             ("org: o\nrepos:\n- name: r\n  archived: true\n", "repos[0].archived", "`archived`", "`settings`"),
             ("org: o\nteam: []\n", "team", "`team`", "`teams`"),

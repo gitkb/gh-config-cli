@@ -45,8 +45,15 @@ pub(super) fn checked_actions_setting(
     if valid {
         Ok(value.clone())
     } else {
+        let expected = match key {
+            "enabled" | "github_owned_allowed" | "verified_allowed" => "true or false",
+            "allowed_actions" => "all, local_only, or selected",
+            "access_level" => "none, user, organization, or enterprise",
+            "patterns_allowed" => "a sequence of strings",
+            _ => "a supported Actions setting",
+        };
         Err(AppError::Config(format!(
-            "Repo {name}: invalid `settings.{key}` value {value:?}"
+            "Repo {name}: invalid `settings.{key}`; expected {expected}"
         )))
     }
 }
@@ -926,6 +933,7 @@ impl GitHubClient {
             } else if archived(&repo.settings, &repo.name)? == Some(false)
                 || written_public(repo)?.is_some()
                 || has_actions_settings(repo)
+                || repo.settings.contains_key("new_owner")
                 || repo.visibility.as_deref().is_some_and(|v| v != "private")
             {
                 let state = match self.get_repo_settings(&repo.name).await {
@@ -2007,6 +2015,14 @@ impl GitHubClient {
                             != Some(crate::config::WorkflowPermissions::Write)
                         || desired.can_approve_pull_request_reviews == Some(true)
                             && held.can_approve_pull_request_reviews != Some(true);
+                    // A 404 cannot prove a transfer row is absent or independent
+                    // of this repository. Resolve that identity in a separate sync.
+                    if increases_permissions && config.repos.iter().enumerate().any(|(index, candidate)| {
+                        candidate.settings.contains_key("new_owner")
+                            && !configured.values().any(|configured_index| *configured_index == index)
+                    }) {
+                        return Err(AppError::Config(format!("Repo {}: workflow-token permission increases cannot run with unresolved transfer identities; resolve, create, or transfer those repositories in a separate sync", repo.name)));
+                    }
                     // Transfers complete asynchronously and invalidate the source-owner
                     // evidence used by a workflow PUT deferred until after settings.
                     if increases_permissions && repo.settings.contains_key("new_owner") {
@@ -12212,8 +12228,7 @@ mod transfer_workflow_tests {
                         }
                         let settings = if legacy { format!("new_owner: other, {wanted}") } else { "new_owner: other".into() };
                         let actions = if legacy { String::new() } else { format!("  actions: {{{wanted}}}\n") };
-                        // archived:false forces canonical alias verification without changing archive state.
-                        let text = format!("org: o\nteams: [{{name: t, members: []}}]\nrepos:\n- name: {name}\n  settings: {{{settings}, archived: false}}\n{actions}");
+                        let text = format!("org: o\nteams: [{{name: t, members: []}}]\nrepos:\n- name: {name}\n  settings: {{{settings}}}\n{actions}");
                         let config = Config::from_yaml_str(&text,"transfer regression").expect("supported canonical/legacy declaration");
                         let file = tempfile::NamedTempFile::new().expect("file");
                         std::fs::write(file.path(),text).expect("write");
@@ -12310,6 +12325,474 @@ mod transfer_workflow_tests {
                     for mock in mocks {
                         mock.assert_async().await;
                     }
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn cross_row_transfer_aliases_refuse_before_any_write() {
+        for legacy in [false, true] {
+            for transfer_first in [false, true] {
+                for alias in ["old", "OLD"] {
+                    for wanted in [
+                        "default_workflow_permissions: write",
+                        "can_approve_pull_request_reviews: true",
+                    ] {
+                        for operation in ["plan", "security", "dry-run", "apply"] {
+                            let mut server = mockito::Server::new_async().await;
+                            let mut mocks = Vec::new();
+                            mocks.push(server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!([{"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}]).to_string()).expect(1).create_async().await);
+                            let detail = json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false});
+                            mocks.push(
+                                server
+                                    .mock("GET", format!("/repos/o/{alias}").as_str())
+                                    .with_body(detail.to_string())
+                                    .expect(1)
+                                    .create_async()
+                                    .await,
+                            );
+                            mocks.push(
+                                server
+                                    .mock("GET", "/repos/o/r")
+                                    .with_body(detail.to_string())
+                                    .expect(1)
+                                    .create_async()
+                                    .await,
+                            );
+                            mocks.push(server.mock("GET","/orgs/o/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect_at_least(0).expect_at_most(1).create_async().await);
+                            mocks.push(server.mock("GET","/repos/o/r/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}).to_string()).expect_at_least(0).expect_at_most(1).create_async().await);
+                            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                                mocks.push(
+                                    server
+                                        .mock(method, mockito::Matcher::Any)
+                                        .expect(0)
+                                        .create_async()
+                                        .await,
+                                );
+                            }
+                            let transfer =
+                                format!("- name: {alias}\n  settings: {{new_owner: other}}\n");
+                            let workflow = if legacy {
+                                format!("- name: r\n  settings: {{{wanted}}}\n")
+                            } else {
+                                format!("- name: r\n  actions: {{{wanted}}}\n")
+                            };
+                            let rows = if transfer_first {
+                                transfer + &workflow
+                            } else {
+                                workflow + &transfer
+                            };
+                            let text = format!(
+                                "org: o\nteams: [{{name: t, members: []}}]\nrepos:\n{rows}"
+                            );
+                            let parsed = Config::from_yaml_str(&text, "cross-row transfer")
+                                .expect("distinct declarations");
+                            let file = tempfile::NamedTempFile::new().expect("file");
+                            std::fs::write(file.path(), text).expect("write");
+                            let mut api = client(&server);
+                            let error = match operation {
+                                "plan" => api
+                                    .plan_actions_policy(&parsed)
+                                    .await
+                                    .expect_err("duplicate canonical identity must be refused")
+                                    .to_string(),
+                                "security" => api
+                                    .diff_security(file.path().to_str().expect("path"))
+                                    .await
+                                    .expect_err("duplicate canonical identity must be refused")
+                                    .to_string(),
+                                _ => api
+                                    .sync(
+                                        file.path().to_str().expect("path"),
+                                        operation == "dry-run",
+                                    )
+                                    .await
+                                    .expect_err("duplicate canonical identity must be refused")
+                                    .to_string(),
+                            };
+                            assert!(
+                                error.contains("same canonical repository"),
+                                "{operation}/{legacy}/{transfer_first}/{alias}: {error}"
+                            );
+                            for mock in mocks {
+                                mock.assert_async().await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_transfer_identity_blocks_actual_workflow_increases() {
+        for legacy in [false, true] {
+            for transfer_first in [false, true] {
+                for wanted in [
+                    "default_workflow_permissions: write",
+                    "can_approve_pull_request_reviews: true",
+                ] {
+                    for operation in ["plan", "security", "dry-run", "apply"] {
+                        let mut server = mockito::Server::new_async().await;
+                        let mut mocks = Vec::new();
+                        mocks.push(server.mock("GET","/orgs/o/repos?type=all&per_page=100").with_body(json!([{"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}]).to_string()).expect(1).create_async().await);
+                        mocks.push(
+                            server
+                                .mock("GET", "/repos/o/old")
+                                .with_status(404)
+                                .expect(1)
+                                .create_async()
+                                .await,
+                        );
+                        // A later read could expose the guarded repository; planning must refuse first.
+                        mocks.push(server.mock("GET","/repos/o/old").with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}).to_string()).expect(0).create_async().await);
+                        mocks.push(server.mock("GET","/orgs/o/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect(1).create_async().await);
+                        mocks.push(server.mock("GET","/repos/o/r/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}).to_string()).expect(1).create_async().await);
+                        for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                            mocks.push(
+                                server
+                                    .mock(method, mockito::Matcher::Any)
+                                    .expect(0)
+                                    .create_async()
+                                    .await,
+                            );
+                        }
+                        let transfer =
+                            "- name: old\n  visibility: private\n  settings: {new_owner: other}\n"
+                                .to_string();
+                        let workflow = if legacy {
+                            format!("- name: r\n  settings: {{{wanted}}}\n")
+                        } else {
+                            format!("- name: r\n  actions: {{{wanted}}}\n")
+                        };
+                        let rows = if transfer_first {
+                            transfer + &workflow
+                        } else {
+                            workflow + &transfer
+                        };
+                        let text = format!("org: o\nrepos:\n{rows}");
+                        let parsed =
+                            Config::from_yaml_str(&text, "unresolved transfer").expect("config");
+                        let file = tempfile::NamedTempFile::new().expect("file");
+                        std::fs::write(file.path(), text).expect("write");
+                        let mut api = client(&server);
+                        let error = match operation {
+                            "plan" => api
+                                .plan_actions_policy(&parsed)
+                                .await
+                                .expect_err("unresolved transfer must be refused")
+                                .to_string(),
+                            "security" => api
+                                .diff_security(file.path().to_str().expect("path"))
+                                .await
+                                .expect_err("unresolved transfer must be refused")
+                                .to_string(),
+                            _ => api
+                                .sync(file.path().to_str().expect("path"), operation == "dry-run")
+                                .await
+                                .expect_err("unresolved transfer must be refused")
+                                .to_string(),
+                        };
+                        assert!(
+                            error.contains("unresolved transfer"),
+                            "{operation}/{legacy}/{transfer_first}: {error}"
+                        );
+                        for mock in mocks {
+                            mock.assert_async().await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn detail(name: &str, id: u64) -> serde_json::Value {
+        json!({"id":id,"name":name,"full_name":format!("o/{name}"),"private":true,"visibility":"private","archived":false})
+    }
+    async fn mock_get(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        body: serde_json::Value,
+        count: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .with_body(body.to_string())
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn distinct_transfer_and_workflow_ids_keep_sync_order() {
+        use std::sync::{Arc, Mutex};
+        for legacy in [false, true] {
+            for transfer_first in [false, true] {
+                for dry_run in [false, true] {
+                    let mut server = mockito::Server::new_async().await;
+                    let mut mocks = Vec::new();
+                    mocks.push(
+                        mock_get(
+                            &mut server,
+                            "/orgs/o/repos?type=all&per_page=100",
+                            json!([detail("r", 7), detail("t", 8)]),
+                            1,
+                        )
+                        .await,
+                    );
+                    mocks.push(mock_get(&mut server, "/repos/o/old", detail("t", 8), 2).await);
+                    mocks.push(mock_get(&mut server, "/repos/o/t", detail("t", 8), 1).await);
+                    mocks.push(mock_get(&mut server, "/repos/o/r", detail("r", 7), 1).await);
+                    mocks.push(mock_get(&mut server,"/orgs/o/actions/permissions/workflow",json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),1).await);
+                    mocks.push(mock_get(&mut server,"/repos/o/r/actions/permissions/workflow",json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),1).await);
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let recorded = Arc::clone(&events);
+                    mocks.push(
+                        server
+                            .mock("POST", "/repos/o/old/transfer")
+                            .match_body(mockito::Matcher::Json(json!({"new_owner":"other"})))
+                            .with_status(202)
+                            .with_body_from_request(move |_| {
+                                recorded.lock().expect("events").push("transfer");
+                                b"{}".to_vec()
+                            })
+                            .expect(usize::from(!dry_run))
+                            .create_async()
+                            .await,
+                    );
+                    let recorded = Arc::clone(&events);
+                    mocks.push(server.mock("PUT","/repos/o/r/actions/permissions/workflow").match_body(mockito::Matcher::Json(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}))).with_status(204).with_body_from_request(move |_| {recorded.lock().expect("events").push("workflow");Vec::new()}).expect(usize::from(!dry_run)).create_async().await);
+                    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                        mocks.push(
+                            server
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let transfer = "- name: old\n  settings: {new_owner: other}\n".to_string();
+                    let policy="default_workflow_permissions: write, can_approve_pull_request_reviews: true";
+                    let workflow = if legacy {
+                        format!("- name: r\n  settings: {{{policy}}}\n")
+                    } else {
+                        format!("- name: r\n  actions: {{{policy}}}\n")
+                    };
+                    let rows = if transfer_first {
+                        transfer + &workflow
+                    } else {
+                        workflow + &transfer
+                    };
+                    let file = tempfile::NamedTempFile::new().expect("file");
+                    std::fs::write(file.path(), format!("org: o\nrepos:\n{rows}")).expect("write");
+                    client(&server)
+                        .sync(file.path().to_str().expect("path"), dry_run)
+                        .await
+                        .expect("distinct owned repositories remain supported");
+                    let expected = if dry_run {
+                        vec![]
+                    } else if transfer_first {
+                        vec!["transfer", "workflow"]
+                    } else {
+                        vec!["workflow", "transfer"]
+                    };
+                    assert_eq!(*events.lock().expect("events"), expected);
+                    for mock in mocks {
+                        mock.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unresolved_transfers_keep_noop_reduction_and_creation_scope() {
+        for legacy in [false, true] {
+            for mode in ["transfer-only", "noop", "reduce", "ordinary-creation"] {
+                for operation in ["plan", "security"] {
+                    let managed = mode != "transfer-only";
+                    let transfer = mode != "ordinary-creation";
+                    let mut server = mockito::Server::new_async().await;
+                    let mut mocks = Vec::new();
+                    mocks.push(
+                        mock_get(
+                            &mut server,
+                            "/orgs/o/repos?type=all&per_page=100",
+                            json!([detail("r", 7)]),
+                            usize::from(managed),
+                        )
+                        .await,
+                    );
+                    mocks.push(
+                        server
+                            .mock("GET", "/repos/o/new")
+                            .with_status(404)
+                            .expect(usize::from(managed && transfer))
+                            .create_async()
+                            .await,
+                    );
+                    mocks.push(mock_get(&mut server,"/orgs/o/actions/permissions/workflow",json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),usize::from(matches!(mode,"noop"|"ordinary-creation"))).await);
+                    let held = if mode == "ordinary-creation" {
+                        json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})
+                    } else {
+                        json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})
+                    };
+                    mocks.push(
+                        mock_get(
+                            &mut server,
+                            "/repos/o/r/actions/permissions/workflow",
+                            held,
+                            usize::from(managed),
+                        )
+                        .await,
+                    );
+                    for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                        mocks.push(
+                            server
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let new_settings = if transfer { "new_owner: other" } else { "" };
+                    let mut rows = format!(
+                        "- name: new\n  visibility: private\n  settings: {{{new_settings}}}\n"
+                    );
+                    if managed {
+                        let wanted = if mode == "reduce" {
+                            "default_workflow_permissions: read, can_approve_pull_request_reviews: false"
+                        } else {
+                            "default_workflow_permissions: write, can_approve_pull_request_reviews: true"
+                        };
+                        rows += &if legacy {
+                            format!("- name: r\n  settings: {{{wanted}}}\n")
+                        } else {
+                            format!("- name: r\n  actions: {{{wanted}}}\n")
+                        };
+                    }
+                    let text = format!("org: o\nrepos:\n{rows}");
+                    let expected = matches!(mode, "reduce" | "ordinary-creation");
+                    let file = tempfile::NamedTempFile::new().expect("file");
+                    std::fs::write(file.path(), &text).expect("write");
+                    let api = client(&server);
+                    if operation == "plan" {
+                        let parsed =
+                            Config::from_yaml_str(&text, "scope controls").expect("config");
+                        let plan = api
+                            .plan_actions_policy(&parsed)
+                            .await
+                            .expect("supported scope");
+                        assert_eq!(plan.0.len(), usize::from(expected));
+                    } else {
+                        assert_eq!(
+                            api.diff_security(file.path().to_str().expect("path"))
+                                .await
+                                .expect("supported scope"),
+                            expected
+                        );
+                    }
+                    for mock in mocks {
+                        mock.assert_async().await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_alias_identity_errors_refuse_before_writes() {
+        for failure in [
+            "forbidden",
+            "malformed",
+            "wrong-owner",
+            "canonical-forbidden",
+            "canonical-missing",
+            "canonical-changed",
+        ] {
+            for operation in ["plan", "security", "dry-run", "apply"] {
+                let mut server = mockito::Server::new_async().await;
+                let mut mocks = Vec::new();
+                mocks.push(
+                    mock_get(
+                        &mut server,
+                        "/orgs/o/repos?type=all&per_page=100",
+                        json!([detail("r", 7), detail("t", 8)]),
+                        1,
+                    )
+                    .await,
+                );
+                let mut alias = detail("t", 8);
+                if failure == "malformed" {
+                    alias["id"] = json!(0);
+                }
+                if failure == "wrong-owner" {
+                    alias["full_name"] = json!("other/t");
+                }
+                mocks.push(
+                    server
+                        .mock("GET", "/repos/o/old")
+                        .with_status(if failure == "forbidden" { 403 } else { 200 })
+                        .with_body(alias.to_string())
+                        .expect(1)
+                        .create_async()
+                        .await,
+                );
+                let canonical_status = match failure {
+                    "canonical-forbidden" => 403,
+                    "canonical-missing" => 404,
+                    _ => 200,
+                };
+                mocks.push(
+                    server
+                        .mock("GET", "/repos/o/t")
+                        .with_status(canonical_status)
+                        .with_body(
+                            detail("t", if failure == "canonical-changed" { 9 } else { 8 })
+                                .to_string(),
+                        )
+                        .expect(usize::from(failure.starts_with("canonical-")))
+                        .create_async()
+                        .await,
+                );
+                for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                    mocks.push(
+                        server
+                            .mock(method, mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await,
+                    );
+                }
+                let text="org: o\nrepos:\n- name: old\n  settings: {new_owner: other}\n- name: r\n  actions: {default_workflow_permissions: write}\n";
+                let file = tempfile::NamedTempFile::new().expect("file");
+                std::fs::write(file.path(), text).expect("write");
+                let mut api = client(&server);
+                let error = match operation {
+                    "plan" => api
+                        .plan_actions_policy(
+                            &Config::from_yaml_str(text, "identity errors").expect("config"),
+                        )
+                        .await
+                        .expect_err("identity failure")
+                        .to_string(),
+                    "security" => api
+                        .diff_security(file.path().to_str().expect("path"))
+                        .await
+                        .expect_err("identity failure")
+                        .to_string(),
+                    _ => api
+                        .sync(file.path().to_str().expect("path"), operation == "dry-run")
+                        .await
+                        .expect_err("identity failure")
+                        .to_string(),
+                };
+                assert!(
+                    error.contains("canonical") || error.contains("403") || error.contains("404"),
+                    "{failure}/{operation}: {error}"
+                );
+                for mock in mocks {
+                    mock.assert_async().await;
                 }
             }
         }

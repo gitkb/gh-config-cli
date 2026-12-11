@@ -253,11 +253,11 @@ fn written_public(repo: &Repo) -> AppResult<Option<bool>> {
     let refuse = |problem: String| AppError::Config(format!("Repo {}: {problem}", repo.name));
     let by_visibility = match repo.settings.get("visibility") {
         None => None,
-        Some(v) => Some(v.as_str().ok_or_else(|| refuse(format!("`settings.visibility` must be a string, got {v:?}")))? == "public"),
+        Some(v) => Some(v.as_str().ok_or_else(|| refuse("`settings.visibility` must be a visibility string (public, private, or internal)".into()))? == "public"),
     };
     let by_private = match repo.settings.get("private") {
         None => None,
-        Some(v) => Some(!v.as_bool().ok_or_else(|| refuse(format!("`settings.private` must be true or false, got {v:?}")))?),
+        Some(v) => Some(!v.as_bool().ok_or_else(|| refuse("`settings.private` must be true or false".into()))?),
     };
     match (by_visibility, by_private) {
         (Some(a), Some(b)) if a != b => Err(refuse("`settings.visibility` and `settings.private` contradict each other.".into())),
@@ -317,7 +317,7 @@ fn actions_disabled(repo: &Repo) -> AppResult<bool> {
         .get("enabled")
         .map(|value| {
             value.as_bool().map(|enabled| !enabled).ok_or_else(|| {
-                AppError::Config(format!("Repo {}: `settings.enabled` must be true or false, got {value:?}", repo.name))
+                AppError::Config(format!("Repo {}: `settings.enabled` must be true or false", repo.name))
             })
         })
         .transpose()
@@ -335,7 +335,7 @@ fn archived(settings: &RepoSettings, repo: &str) -> AppResult<Option<bool>> {
         .get(ARCHIVED)
         .map(|v| {
             v.as_bool().ok_or_else(|| {
-                AppError::GitHubApi(format!("Repo {repo}: `{ARCHIVED}` must be true or false, got {v:?}"))
+                AppError::GitHubApi(format!("Repo {repo}: `settings.{ARCHIVED}` must be true or false"))
             })
         })
         .transpose()
@@ -4203,6 +4203,306 @@ mod webhook_preview_tests {
                 for mock in mocks {
                     mock.assert_async().await;
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod malformed_setting_output_tests {
+    use super::*;
+    const CHILD_API: &str = "GH_CONFIG_MALFORMED_TEST_API";
+    const TEST: &str = "github::malformed_setting_output_tests::malformed_settings_refuse_without_credential_output_or_io";
+    const CANARIES: [&str; 5] = [
+        "SYNTHETIC_VALIDATION_PATH",
+        "SYNTHETIC_VALIDATION_PASSWORD",
+        "SYNTHETIC_VALIDATION_QUERY",
+        "SYNTHETIC_VALIDATION_FRAGMENT",
+        "SYNTHETIC_VALIDATION_TAG",
+    ];
+    const OPERATIONS: [&str; 8] = [
+        "export-preview",
+        "export-file",
+        "diff-file",
+        "sync-preview",
+        "sync-apply",
+        "security-file",
+        "diff-snapshot",
+        "security-snapshot",
+    ];
+
+    struct Case {
+        key: &'static str,
+        yaml: String,
+        snapshot: bool,
+    }
+    fn cases() -> Vec<Case> {
+        let url = format!(
+            "https://user:{}@example.invalid/hooks/{}?signature={}#{}",
+            CANARIES[1], CANARIES[0], CANARIES[2], CANARIES[3]
+        );
+        let scalar = serde_json::to_string(&url).expect("quoted URL");
+        let object = json!({(CANARIES[0]):url});
+        let values = [
+            scalar.clone(),
+            object.to_string(),
+            json!([object, url]).to_string(),
+            format!("!{} {scalar}", CANARIES[4]),
+        ];
+        let mut rows = Vec::new();
+        for key in [
+            "patterns_allowed",
+            "enabled",
+            "github_owned_allowed",
+            "verified_allowed",
+            "allowed_actions",
+            "access_level",
+            "private",
+            "archived",
+            "visibility",
+        ] {
+            for value in &values {
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  settings: {{{key}: {value}}}\n"),
+                    snapshot: true,
+                });
+            }
+        }
+        for key in [
+            "default_workflow_permissions",
+            "can_approve_pull_request_reviews",
+        ] {
+            for value in &values {
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  settings: {{{key}: {value}}}\n"),
+                    snapshot: true,
+                });
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  actions: {{{key}: {value}}}\n"),
+                    snapshot: false,
+                });
+                let sibling = if key == "default_workflow_permissions" {
+                    "can_approve_pull_request_reviews: false"
+                } else {
+                    "default_workflow_permissions: read"
+                };
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nactions: {{{key}: {value}, {sibling}}}\n"),
+                    snapshot: false,
+                });
+            }
+        }
+        for value in [&values[0], &values[2], &values[3]] {
+            rows.push(Case {
+                key: "settings",
+                yaml: format!("org: o\nrepos:\n- name: r\n  settings: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "actions",
+                yaml: format!("org: o\nrepos:\n- name: r\n  actions: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "actions",
+                yaml: format!("org: o\nactions: {value}\n"),
+                snapshot: false,
+            });
+        }
+        rows.push(Case {
+            key: "settings",
+            yaml: format!("org: o\nrepos:\n- name: r\n  settings: {}\n", values[1]),
+            snapshot: true,
+        });
+        rows.push(Case {
+            key: "actions",
+            yaml: format!("org: o\nrepos:\n- name: r\n  actions: {}\n", values[1]),
+            snapshot: false,
+        });
+        rows.push(Case {
+            key: "actions",
+            yaml: format!("org: o\nactions: {}\n", values[1]),
+            snapshot: false,
+        });
+        rows.push(Case {key:"default_workflow_permissions",yaml:format!("org: o\nrepos:\n- name: {scalar}\n  settings: {{default_workflow_permissions: {scalar}}}\n"),snapshot:true});
+        rows
+    }
+
+    async fn child(api: String) {
+        env_logger::try_init().expect("isolated logger");
+        let mut client = GitHubClient {
+            client: GitHubHttp::new("synthetic-validation-auth"),
+            org: "o".into(),
+            api_url: api,
+        };
+        let mut count = 0;
+        for (index, case) in cases().into_iter().enumerate() {
+            for operation in OPERATIONS {
+                if operation.ends_with("snapshot") && !case.snapshot {
+                    continue;
+                }
+                let file = tempfile::NamedTempFile::new().expect("file");
+                std::fs::write(file.path(), &case.yaml).expect("write");
+                let path = file.path().to_str().expect("path");
+                let result = match operation {
+                    "export-preview" => client.generate_config_and_write(path, true).await,
+                    "export-file" => client.generate_config_and_write(path, false).await,
+                    "diff-file" => client.diff(path).await.map(|_| ()),
+                    "sync-preview" => client.sync(path, true).await,
+                    "sync-apply" => client.sync(path, false).await,
+                    "security-file" => client.diff_security(path).await.map(|_| ()),
+                    _ => {
+                        let raw: Config = serde_yaml::from_str(&case.yaml)
+                            .expect("raw settings snapshot is representable");
+                        if operation == "diff-snapshot" {
+                            client.diff_config(&raw).await.map(|_| ())
+                        } else {
+                            client.diff_security_config(&raw).await.map(|_| ())
+                        }
+                    }
+                };
+                let error = result
+                    .expect_err("malformed declaration must be refused")
+                    .to_string();
+                log::error!("case {index}/{operation}: {error}");
+                assert!(
+                    error.contains(case.key),
+                    "useful setting context missing: {index}/{operation}: {error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(path).expect("source after refusal"),
+                    case.yaml
+                );
+                count += 1;
+            }
+        }
+        println!("CHECKED_VALIDATION_REFUSALS={count}");
+    }
+
+    #[test]
+    fn valid_settings_and_unrelated_diagnostics_keep_their_behavior() {
+        for (key, value) in [
+            ("enabled", "true"),
+            ("github_owned_allowed", "false"),
+            ("verified_allowed", "true"),
+            ("allowed_actions", "selected"),
+            ("access_level", "enterprise"),
+            ("patterns_allowed", "[z/*, a/*, z/*]"),
+            ("private", "true"),
+            ("archived", "false"),
+            ("visibility", "private"),
+        ] {
+            let config = Config::from_yaml_str(
+                &format!("org: o\nrepos: [{{name: r, settings: {{{key}: {value}}}}}]\n"),
+                "valid controls",
+            )
+            .expect("supported setting");
+            check_archived(&config).expect("archive shape");
+            check_access_levels(&config).expect("settings shape");
+            if key == "patterns_allowed" {
+                assert_eq!(
+                    actions::checked_actions_setting("r", key, &config.repos[0].settings[key])
+                        .expect("normalization"),
+                    serde_yaml::to_value(vec!["a/*", "z/*"]).expect("sorted unique")
+                );
+            }
+        }
+        for permissions in ["read", "write"] {
+            for approval in [false, true] {
+                let fields=format!("default_workflow_permissions: {permissions}, can_approve_pull_request_reviews: {approval}");
+                let canonical = Config::from_yaml_str(
+                    &format!("org: o\nrepos: [{{name: r, actions: {{{fields}}}}}]\n"),
+                    "canonical",
+                )
+                .expect("canonical policy");
+                let legacy = Config::from_yaml_str(
+                    &format!("org: o\nrepos: [{{name: r, settings: {{{fields}}}}}]\n"),
+                    "legacy",
+                )
+                .expect("legacy policy");
+                assert_eq!(canonical.repos[0].actions, legacy.repos[0].actions);
+                assert!(!legacy.repos[0]
+                    .settings
+                    .contains_key("default_workflow_permissions"));
+            }
+        }
+        let error = Config::from_yaml_str("org: o\nteam: []\n", "unknown field control")
+            .expect_err("unrelated unknown field refused")
+            .to_string();
+        assert!(error.contains("unknown field `team`") && error.contains("teams"));
+        let error = Config::from_yaml_str(
+            "org: o\nrepos: [{name: r, settings: {archive: true}}]\n",
+            "settings typo",
+        )
+        .expect_err("unknown setting refused")
+        .to_string();
+        assert!(
+            error.contains("repos[0].settings")
+                && error.contains("unknown setting")
+                && error.contains("archived")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_settings_refuse_without_credential_output_or_io() {
+        if let Ok(api) = std::env::var(CHILD_API) {
+            child(api).await;
+            return;
+        }
+        let expected: usize = cases()
+            .iter()
+            .map(|case| if case.snapshot { 8 } else { 6 })
+            .sum();
+        for level in [None, Some("debug"), Some("trace")] {
+            let mut server = mockito::Server::new_async().await;
+            let mut forbidden = Vec::new();
+            for method in ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"] {
+                forbidden.push(
+                    server
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let mut command =
+                tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD_API, server.url())
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN");
+            if let Some(level) = level {
+                command.env("RUST_LOG", level);
+            } else {
+                command.env_remove("RUST_LOG");
+            }
+            let output = command
+                .output()
+                .await
+                .expect("isolated validation subprocess");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for canary in CANARIES {
+                assert!(
+                    !combined.contains(canary),
+                    "credential escaped in malformed refusal at {level:?}"
+                );
+            }
+            assert!(
+                output.status.success(),
+                "validation cases failed at {level:?}: {combined}"
+            );
+            assert!(combined.contains(&format!("CHECKED_VALIDATION_REFUSALS={expected}")));
+            for mock in forbidden {
+                mock.assert_async().await;
             }
         }
     }
