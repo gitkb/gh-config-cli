@@ -3,11 +3,14 @@
 
     This module provides the `GitHubClient` struct and related types for interacting with the GitHub REST API.
     It supports operations such as updating repository settings, managing teams, users, and webhooks, and
-    generating configuration from a GitHub organization. All API interactions are authenticated and support
-    dry-run mode for previewing changes.
+    generating configuration from a GitHub organization. Policy requests are authenticated; public inventory
+    coverage is read without credentials. Dry-run mode previews changes.
 
     Public APIs are documented for maintainability. Internal response structs are used for deserialization.
 */
+
+#[path = "github_actions.rs"]
+mod actions;
 
 use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
@@ -27,8 +30,25 @@ const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const ARCHIVED: &str = "archived";
 /// The repo setting that lets PRs merge themselves once their requirements are met.
 const ALLOW_AUTO_MERGE: &str = "allow_auto_merge";
-/// Who outside a private repo may use its Actions workflows: `none`, `user` or `organization`.
+/// Who outside a private repo may use its workflows: `none`, `user`, `organization` or Enterprise `enterprise`.
 const ACCESS_LEVEL: &str = "access_level";
+/// Actions controls whose declared intent must survive a retained permission increase.
+const ACTIONS_SETTING_FIELDS: [(&str, &str); 6] = [
+    ("enabled", ""), ("allowed_actions", ""),
+    ("github_owned_allowed", "/selected-actions"),
+    ("verified_allowed", "/selected-actions"),
+    ("patterns_allowed", "/selected-actions"),
+    (ACCESS_LEVEL, "/access"),
+];
+
+struct UnfilteredConfig {
+    config: Config,
+    unread: Vec<String>,
+    unrecorded: Vec<String>,
+    access_observations: std::collections::BTreeMap<String, Option<String>>,
+    repository_observations: std::collections::BTreeMap<String, actions::ImportedRepositoryObservation>,
+    workflow_observations: std::collections::BTreeMap<String, crate::config::WorkflowSettings>,
+}
 /// The repo ruleset `required_checks` is kept in. gh-config owns every rule in it.
 const REQUIRE_CI: &str = "Require CI";
 const REQUIRED_STATUS_CHECKS: &str = "required_status_checks";
@@ -234,11 +254,11 @@ fn written_public(repo: &Repo) -> AppResult<Option<bool>> {
     let refuse = |problem: String| AppError::Config(format!("Repo {}: {problem}", repo.name));
     let by_visibility = match repo.settings.get("visibility") {
         None => None,
-        Some(v) => Some(v.as_str().ok_or_else(|| refuse(format!("`settings.visibility` must be a string, got {v:?}")))? == "public"),
+        Some(v) => Some(v.as_str().ok_or_else(|| refuse("`settings.visibility` must be a visibility string (public, private, or internal)".into()))? == "public"),
     };
     let by_private = match repo.settings.get("private") {
         None => None,
-        Some(v) => Some(!v.as_bool().ok_or_else(|| refuse(format!("`settings.private` must be true or false, got {v:?}")))?),
+        Some(v) => Some(!v.as_bool().ok_or_else(|| refuse("`settings.private` must be true or false".into()))?),
     };
     match (by_visibility, by_private) {
         (Some(a), Some(b)) if a != b => Err(refuse("`settings.visibility` and `settings.private` contradict each other.".into())),
@@ -248,13 +268,17 @@ fn written_public(repo: &Repo) -> AppResult<Option<bool>> {
 
 /// Whether a repo is public once `sync` is done with it: what its settings write, else what it is now. That is
 /// GitHub's visibility (`current`) for a repo that exists, and the top-level `visibility` it is created with for
-/// one that doesn't (top-level `visibility` is used only to create). `None` only for a missing repo with no
-/// visibility, which `sync` refuses to create.
+/// one that doesn't (top-level `visibility` is used only to create). `None` when neither the configuration nor
+/// live metadata establishes visibility; that cannot authorize nonpublic workflow sharing.
 fn ends_public(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<Option<bool>> {
-    Ok(written_public(repo)?.or_else(|| match current {
-        Some(current) => Some(current.get("visibility").and_then(|v| v.as_str()) == Some("public")),
+    let live = match current {
+        Some(current) => {
+            let (private, visibility) = actions::detail_visibility(&repo.name, current)?;
+            visibility.map(|value| value == "public").or_else(|| private.map(|value| !value))
+        }
         None => repo.visibility.as_deref().map(|v| v == "public"),
-    }))
+    };
+    Ok(written_public(repo)?.or(live))
 }
 
 /// Whether an `access_level` asks for more than `none`, the only level a public repo can have.
@@ -263,11 +287,11 @@ fn grants_access(repo: &Repo) -> bool {
 }
 
 /// Refuses an `access_level` other than `none` on a repo that ends up public (`ends_public`): GitHub has no access
-/// level for public repos.
+/// level for public repos. Unresolved final visibility cannot authorize sharing either.
 fn check_access_level(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<()> {
-    if grants_access(repo) && ends_public(repo, current)? == Some(true) {
+    if grants_access(repo) && ends_public(repo, current)? != Some(false) {
         return Err(AppError::Config(format!(
-            "Repo {}: `{ACCESS_LEVEL}` other than `none` applies only to private repos, and it ends up public.",
+            "Repo {}: `{ACCESS_LEVEL}` other than `none` applies only to verified nonpublic repos; it ends up public or its visibility is unknown.",
             repo.name
         )));
     }
@@ -275,13 +299,30 @@ fn check_access_level(repo: &Repo, current: Option<&RepoSettings>) -> AppResult<
 }
 
 /// What the config alone decides, for every repo before anything reads or writes GitHub (dry runs included):
-/// visibility settings that contradict each other, and an access level on a repo its settings make public.
+/// visibility settings that contradict each other, Boolean Actions enablement, and an access level on a repo its settings make public.
 /// Cases that turn on GitHub's current visibility are refused when `sync` reaches the repo, before its first write.
 fn check_access_levels(config: &Config) -> AppResult<()> {
-    config.repos.iter().try_for_each(|repo| match written_public(repo)? {
-        Some(true) if grants_access(repo) => check_access_level(repo, None),
-        _ => Ok(()),
+    config.repos.iter().try_for_each(|repo| {
+        actions_disabled(repo)?;
+        actions::validate_actions_settings(repo)?;
+        match written_public(repo)? {
+            Some(true) if grants_access(repo) => check_access_level(repo, None),
+            _ => Ok(()),
+        }
     })
+}
+
+/// Explicit Actions disablement can be a prerequisite for broader workflow defaults.
+fn actions_disabled(repo: &Repo) -> AppResult<bool> {
+    repo.settings
+        .get("enabled")
+        .map(|value| {
+            value.as_bool().map(|enabled| !enabled).ok_or_else(|| {
+                AppError::Config(format!("Repo {}: `settings.enabled` must be true or false", repo.name))
+            })
+        })
+        .transpose()
+        .map(|disabled| disabled.unwrap_or(false))
 }
 
 /// Rejects a config whose `archived` values aren't booleans, before anything reads or writes GitHub.
@@ -295,7 +336,7 @@ fn archived(settings: &RepoSettings, repo: &str) -> AppResult<Option<bool>> {
         .get(ARCHIVED)
         .map(|v| {
             v.as_bool().ok_or_else(|| {
-                AppError::GitHubApi(format!("Repo {repo}: `{ARCHIVED}` must be true or false, got {v:?}"))
+                AppError::GitHubApi(format!("Repo {repo}: `settings.{ARCHIVED}` must be true or false"))
             })
         })
         .transpose()
@@ -449,11 +490,26 @@ impl GitHubClient {
 
     /// Every item of a GitHub list, following `Link: rel="next"` from page to page.
     async fn get_all<T: DeserializeOwned>(&self, url: &str) -> AppResult<Vec<T>> {
+        self.get_all_with_auth(url, true).await
+    }
+
+    async fn get_all_public<T: DeserializeOwned>(&self, url: &str) -> AppResult<Vec<T>> {
+        self.get_all_with_auth(url, false).await
+    }
+
+    async fn get_all_with_auth<T: DeserializeOwned>(&self, url: &str, authenticated: bool) -> AppResult<Vec<T>> {
         let mut items = Vec::new();
         let mut next = Some(url.to_string());
+        let mut visited = HashSet::new();
         while let Some(url) = next {
-            let response = self.get(&url).await?;
-            next = match next_page(response.headers()) {
+            if !visited.insert(url.clone()) {
+                return Err(AppError::GitHubApi(format!("Repeated GitHub inventory page URL {url}")));
+            }
+            if !authenticated && visited.len() > 10_000 {
+                return Err(AppError::GitHubApi("Public inventory exceeds the bounded page limit".into()));
+            }
+            let response = if authenticated { self.get(&url).await? } else { self.client.public_get(&url).await? };
+            next = match next_page(response.headers())? {
                 None => None,
                 Some(target) => {
                     // A relative target (RFC 8288) resolves against this page's URL.
@@ -470,7 +526,10 @@ impl GitHubClient {
             };
             let text = response.text().await?;
             let page: Vec<T> = serde_json::from_str(&text)
-                .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+                .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
+            if !authenticated && page.is_empty() && next.is_some() {
+                return Err(AppError::GitHubApi("Public inventory has an empty page with a next link".into()));
+            }
             items.extend(page);
         }
         Ok(items)
@@ -485,9 +544,8 @@ impl GitHubClient {
             error!("Empty response body from GET {}", full_url);
             return Err(AppError::GitHubApi("Empty response body".to_string()));
         }
-        debug!("Raw response for {}: {}", full_url, text);
         let repo_json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
         // Convert to serde_yaml::Value for consistency with config
         let repo_yaml: serde_yaml::Value = serde_yaml::to_value(repo_json)
             .map_err(|e| AppError::GitHubApi(format!("Failed to convert repo JSON to YAML: {}", e)))?;
@@ -510,28 +568,35 @@ impl GitHubClient {
         let read = async {
             let text = self.get(&url).await?.text().await?;
             let access: serde_json::Value = serde_json::from_str(&text)?;
+            actions::checked_actions_setting(repo_name, ACCESS_LEVEL, &serde_yaml::to_value(&access[ACCESS_LEVEL])?)
+                .map_err(|_| AppError::GitHubApi(format!("Invalid live Actions {ACCESS_LEVEL} response")))?;
             access[ACCESS_LEVEL]
                 .as_str()
                 .map(String::from)
-                .ok_or_else(|| AppError::GitHubApi(format!("no `{ACCESS_LEVEL}` in {access}")))
+                .ok_or_else(|| AppError::GitHubApi(format!("Missing `{ACCESS_LEVEL}` in Actions response")))
         };
         read.await.map_err(|e| AppError::GitHubApi(format!("Reading the Actions access level of {}/{} from {url}: {e}", self.org, repo_name)))
     }
 
     /// Creates a repo the config lists and GitHub doesn't have. Its `visibility` must be given: a guess could
     /// publish a private repo.
-    async fn create_repo(&self, repo: &Repo, dry_run: bool) -> AppResult<()> {
+    async fn create_repo(&self, repo: &Repo, dry_run: bool) -> AppResult<Option<actions::VerifiedPatternSupport>> {
         let visibility = repo.visibility.as_deref().ok_or_else(|| {
-            AppError::Config(format!("Repo {} doesn't exist on GitHub. Give it a `visibility` (public or private) to create it.", repo.name))
+            AppError::Config(format!("Repo {} is missing or inaccessible on GitHub. Give an explicit `visibility` (public, private, or internal) before considering creation.", repo.name))
         })?;
+        if !matches!(visibility, "public" | "private" | "internal") {
+            return Err(AppError::Config(format!("Repo {} has an unsupported creation visibility", repo.name)));
+        }
+        let target = actions::requested_visibility(repo)?.unwrap_or(visibility);
+        let pattern_support = self.verify_action_pattern_support(repo, target == "public").await?;
         if dry_run {
             println!("[Dry Run] Would create {} repo {}/{}, then apply its settings", visibility, self.org, repo.name);
-            return Ok(());
+            return Ok(pattern_support);
         }
         let url = format!("{}/orgs/{}/repos", self.api_url, self.org);
         self.send_post(&url, json!({ "name": repo.name, "visibility": visibility })).await?;
         info!("Created {} repo {}/{}", visibility, self.org, repo.name);
-        Ok(())
+        Ok(pattern_support)
     }
 
     /// The repo's own `Require CI` ruleset, if it has one: one list request, plus one for its rules when it exists.
@@ -541,7 +606,7 @@ impl GitHubClient {
         let Some(found) = rulesets.into_iter().find(|r| r.name == REQUIRE_CI) else { return Ok(None) };
         let url = format!("{}/repos/{}/{}/rulesets/{}", self.api_url, self.org, repo, found.id);
         let ruleset: serde_json::Value = serde_json::from_str(&self.get(&url).await?.text().await?)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
         parse_require_ci(repo, &ruleset).map(Some)
     }
 
@@ -561,32 +626,13 @@ impl GitHubClient {
     async fn read_org_actions(&self) -> AppResult<OrgActions> {
         let url = format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org);
         let held: serde_json::Value = serde_json::from_str(&self.get(&url).await?.text().await?)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
         // Only the fields a config holds: GitHub may add others.
         let fields = json!({
             "default_workflow_permissions": held["default_workflow_permissions"],
             "can_approve_pull_request_reviews": held["can_approve_pull_request_reviews"],
         });
-        serde_json::from_value(fields).map_err(|e| AppError::GitHubApi(format!("Unexpected response from {}: {}", url, e)))
-    }
-
-    /// Makes the org's Actions workflow settings `actions`, writing only when they differ.
-    async fn sync_org_actions(&self, actions: &OrgActions, dry_run: bool) -> AppResult<()> {
-        let held = self.read_org_actions().await?;
-        if held == *actions {
-            return Ok(());
-        }
-        let describe = |a: &OrgActions| {
-            format!("default_workflow_permissions: {}, can_approve_pull_request_reviews: {}", a.default_workflow_permissions.as_str(), a.can_approve_pull_request_reviews)
-        };
-        if dry_run {
-            println!("[Dry Run] Would set the Actions workflow settings of {} to {} (now {})", self.org, describe(actions), describe(&held));
-            return Ok(());
-        }
-        let url = format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org);
-        self.send_put(&url, Some(serde_json::to_value(actions)?)).await?;
-        info!("Actions workflow settings of {} now: {}", self.org, describe(actions));
-        Ok(())
+        serde_json::from_value(fields).map_err(|_| AppError::GitHubApi(format!("Unexpected response from {}", url)))
     }
 
     /// Makes the repo's `Require CI` ruleset require exactly `repo.required_checks`, with exactly
@@ -638,7 +684,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi("Empty response body".to_string()));
                 }
                 let team: TeamResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 if team.name == team_name {
                     Ok(Some(team))
                 } else {
@@ -660,7 +706,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi("Empty response body".to_string()));
                 }
                 let membership: MembershipResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 Ok(Some(membership.role))
             }
             Err(AppError::GitHubResponse { status: reqwest::StatusCode::NOT_FOUND, .. }) => Ok(None),
@@ -700,7 +746,6 @@ impl GitHubClient {
             }
         });
     
-        debug!("Webhook create payload: {}", serde_json::to_string(&body)?);
         info!("Creating webhook for {}/{}", self.org, repo_name);
         self.send_post(&url, body).await?;
         Ok(())
@@ -724,7 +769,6 @@ impl GitHubClient {
             // "remove_events": [] // Optional: Specific events to remove
         });
     
-        debug!("Webhook update payload: {}", serde_json::to_string(&body)?);
         info!("Updating webhook {} for {}/{}", hook_id, self.org, repo_name); // Log hook_id
         self.send_patch(&url, body).await?;
         Ok(())
@@ -807,8 +851,37 @@ impl GitHubClient {
     /// Writes the settings `only` accepts that differ from `current`. Writes go out in URL order, so the repo's own
     /// PATCH (visibility included) comes before anything under it, such as the Actions access level.
     pub async fn update_repo_settings(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, dry_run: bool) -> AppResult<()> {
-        let desired = &repo.settings;
+        actions::validate_actions_settings(repo)?;
+        let observed = self.observe_actions_before_update(repo, current, &only, None).await?;
+        self.update_repo_settings_observed(repo, current, only, &observed, dry_run).await
+    }
+
+    /// Read before activation, then reuse this operation-local observation during the settings write.
+    async fn observe_actions_before_update(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, support: Option<&actions::VerifiedPatternSupport>) -> AppResult<RepoSettings> {
+        let mut managed = repo.clone();
+        managed.settings.retain(|key, _| only(key));
+        if managed.settings.contains_key("allowed_actions") {
+            // GitHub requires enabled in this endpoint's PUT even if only the mode changes.
+            managed.settings.entry("enabled".into()).or_insert(serde_yaml::Value::Bool(false));
+        }
+        if !actions::has_actions_settings(&managed) { return Ok(RepoSettings::new()); }
+        let privacy = actions::detail_visibility(&repo.name, current)?;
+        self.read_declared_actions_settings_with_support(&managed,
+            privacy.1 == Some("public") || privacy.0 == Some(false), actions::ActionsSettingsRead::BeforeApply, support).await
+    }
+
+    async fn update_repo_settings_observed(&self, repo: &Repo, current: &RepoSettings, only: impl Fn(&str) -> bool, observed: &RepoSettings, dry_run: bool) -> AppResult<()> {
+        actions::validate_actions_settings(repo)?;
+        let mut normalized_desired = repo.settings.clone();
+        if let Some(patterns) = normalized_desired.get_mut("patterns_allowed") {
+            *patterns = actions::checked_actions_setting(&repo.name, "patterns_allowed", patterns)?;
+        }
+        let desired = &normalized_desired;
         let mapping = crate::api_mapping::repo_settings();
+        let mut authoritative = current.clone();
+        for (key, _) in ACTIONS_SETTING_FIELDS {authoritative.remove(key);}
+        authoritative.extend(observed.clone());
+        let current = &authoritative;
 
         // --- Optimization suggestion (Apply after fixing URL): ---
         // Instead of sending one PATCH per setting, collect all PATCHes for the same endpoint.
@@ -817,7 +890,15 @@ impl GitHubClient {
         // The tuple stores (HTTP Method, Body Map)
 
         for (k, v_desired) in desired.iter().filter(|(k, _)| k.as_str() != ARCHIVED && only(k)) {
-            if let Some(field_map) = mapping.get(k.as_str()) {
+            let normalized_private;
+            let (k, v_desired) = if k == "private" && v_desired.as_bool() == Some(true)
+                && current.get("private").and_then(|v| v.as_bool()) == Some(true)
+                && current.get("visibility").and_then(|v| v.as_str()) != Some("private")
+                && !desired.contains_key("visibility") {
+                normalized_private = serde_yaml::Value::String("private".into());
+                ("visibility", &normalized_private)
+            } else { (k.as_str(), v_desired) };
+            if let Some(field_map) = mapping.get(k) {
                 let v_current = current.get(k);
                 if v_current != Some(v_desired) {
                     // Construct the *full* URL for this *specific* setting's mapped endpoint
@@ -848,19 +929,40 @@ impl GitHubClient {
         }
 
 
+        // A changed endpoint retains every explicitly managed sibling field,
+        // even when that sibling already matched its observed value.
+        for (key, endpoint) in ACTIONS_SETTING_FIELDS {
+            if let Some(value) = desired.get(key).filter(|_| only(key)) {
+                let url = format!("{}/repos/{}/{}/actions/permissions{endpoint}", self.api_url, self.org, repo.name);
+                if let Some((_, body)) = pending_updates.get_mut(&url) {
+                    body.entry(key.to_string()).or_insert(serde_json::to_value(value)?);
+                }
+            }
+        }
+        let permissions_url = format!("{}/repos/{}/{}/actions/permissions", self.api_url, self.org, repo.name);
+        if let Some((_, body)) = pending_updates.get_mut(&permissions_url) {
+            if !body.contains_key("enabled") {
+                let enabled = current.get("enabled").and_then(|v| v.as_bool()).ok_or_else(|| AppError::GitHubApi(format!("Repo {}: cannot preserve current Actions enablement", repo.name)))?;
+                body.insert("enabled".into(), json!(enabled));
+            }
+        }
         // --- Apply Grouped Updates ---
         for (full_url, (method, body_map)) in pending_updates {
              if body_map.is_empty() { continue; } // Skip if no changes ended up for this group
 
+             // Request values stay intact; only diagnostic copies use display redaction.
+             let display_body = body_map.iter().map(|(key, value)| {
+                 Ok((key.clone(), setting_for_display(key, &serde_yaml::to_value(value)?)))
+             }).collect::<AppResult<std::collections::BTreeMap<_, _>>>()?;
              let body = serde_json::Value::Object(body_map);
 
              if dry_run {
                  info!(
                      "[Dry Run] Would {} {} with body: {:?}",
-                     method, full_url, body // Log the full URL
+                     method, full_url, display_body // Values are display-only.
                  );
              } else {
-                 debug!("{} {} with body: {:?}", method, full_url, body); // Log the full URL
+                 debug!("{} {} with body: {:?}", method, full_url, display_body); // Log the full URL
                  match method.as_str() { // Use the stored method string
                      "PATCH" => self.send_patch(&full_url, body).await?, // Pass the FULL URL
                      "PUT" => self.send_put(&full_url, Some(body)).await?, // Pass the FULL URL
@@ -1095,7 +1197,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi(format!("GET {} returned an empty body instead of the team's permissions", full_url)));
                 }
                 let perms: TeamRepoResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 Ok(perms.permissions.level().map(String::from))
             }
             Err(AppError::GitHubResponse { status: reqwest::StatusCode::NOT_FOUND, .. }) => Ok(None),
@@ -1111,9 +1213,16 @@ impl GitHubClient {
             Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (config, unread, unrecorded) = self.generate_unfiltered_config_from_org(file.as_ref()).await?;  // Make sure to call an unfiltered version
+        if let Some(file) = file.as_ref() {
+            check_archived(file)?;
+            check_access_levels(file)?;
+        }
+        let UnfilteredConfig { mut config, mut unread, unrecorded, repository_observations, workflow_observations, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread, &repository_observations).await?;
+        self.verify_export_transfer_scope(canonical_file.as_ref(), &repository_observations, &workflow_observations).await?;
+        actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
-            println!("Not read, so these keep what the file has for them: {}", unread.join(", "));
+            println!("Declarations preserved for unresolved live state: {}", unread.join(", "));
         }
         if !unrecorded.is_empty() {
             println!("Not read, so the config doesn't record them: {}", unrecorded.join(", "));
@@ -1125,11 +1234,14 @@ impl GitHubClient {
          let mut yaml_content = String::new();
          yaml_content.push_str(&format!("org: {}\n\n", config.org));
          if let Some(actions) = &config.actions {
-             yaml_content.push_str("actions:\n");
-             yaml_content.push_str(&format!("  default_workflow_permissions: {}\n", actions.default_workflow_permissions.as_str()));
-             yaml_content.push_str(&format!("  can_approve_pull_request_reviews: {}\n\n", actions.can_approve_pull_request_reviews));
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", actions)]))?);
+             yaml_content.push('\n');
          }
 
+         if let Some(groups) = &config.runner_groups {
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("runner_groups", groups)]))?);
+             yaml_content.push('\n');
+         }
          // Add assignments (sorted)
          let mut assignments = config.assignments;
          assignments.sort_by(|a, b| a.team.cmp(&b.team).then(a.repo.cmp(&b.repo)));
@@ -1148,13 +1260,7 @@ impl GitHubClient {
 
          // Add default webhook if present
          if let Some(default_webhook) = &config.default_webhook {
-             yaml_content.push_str("default_webhook:\n");
-             yaml_content.push_str(&format!("  url: {}\n", default_webhook.url));
-             yaml_content.push_str(&format!("  content_type: {}\n", default_webhook.content_type));
-             yaml_content.push_str("  events:\n");
-             for event in &default_webhook.events {
-                 yaml_content.push_str(&format!("  - {}\n", event));
-             }
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("default_webhook", default_webhook)]))?);
              yaml_content.push_str("\n");
          }
 
@@ -1172,29 +1278,17 @@ impl GitHubClient {
          if !repos.is_empty() {
              yaml_content.push_str("repos:\n");
              for repo in &repos {
-                 yaml_content.push_str(&format!("- name: {}\n", repo.name));
+                 yaml_content.push_str(&format!("- name: {}\n", serde_yaml::to_string(&repo.name)?.trim()));
 
-                 // Only write settings actually fetched/relevant (potentially limited set here)
-                 if !repo.settings.is_empty() {
-                       yaml_content.push_str("  settings:\n");
-                       // Example: Write only specific known settings for cleaner output
-                       let keys_to_write = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge", ARCHIVED, ALLOW_AUTO_MERGE, ACCESS_LEVEL];
-                       let mut setting_keys: Vec<_> = repo.settings.keys().collect();
-                       setting_keys.sort(); // Sort keys within settings
-                       for key in setting_keys {
-                           if keys_to_write.contains(&key.as_str()) {
-                             if let Some(value) = repo.settings.get(key) {
-                                let val_str = serde_yaml::to_string(value).unwrap_or_default().trim().to_string();
-                                // Basic indentation and handling for simple values
-                                yaml_content.push_str(&format!("    {}: {}\n", key, val_str));
-                              }
-                           }
-                       }
-                 } else {
-                      // Still ensure settings key exists if empty
-                      yaml_content.push_str("  settings: {}\n");
+                 if let Some(settings) = &repo.actions {
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                  }
-
+                 // Generated live settings are already filtered by the reader. A retained
+                 // declaration may hold other supported settings: serialize the complete map,
+                 // including nested and multiline values, without silently dropping intent.
+                 let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("settings", &repo.settings)]))?;
+                 for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
 
                  if let Some(visibility) = &repo.visibility {
                      yaml_content.push_str(&format!("  visibility: {}\n", visibility));
@@ -1203,13 +1297,8 @@ impl GitHubClient {
                      yaml_content.push_str("  use_default_webhook: true\n");
                  }
                  if let Some(webhook) = &repo.webhook {
-                     yaml_content.push_str("  webhook:\n");
-                     yaml_content.push_str(&format!("    url: {}\n", webhook.url));
-                     yaml_content.push_str(&format!("    content_type: {}\n", webhook.content_type));
-                     yaml_content.push_str("    events:\n");
-                     for event in &webhook.events {
-                         yaml_content.push_str(&format!("    - {}\n", event));
-                     }
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("webhook", webhook)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                  }
                 if !repo.required_checks.is_empty() {
                     yaml_content.push_str("  required_checks:\n");
@@ -1228,28 +1317,20 @@ impl GitHubClient {
                         yaml_content.push_str(&format!("    mode: {}\n", bypass.mode.as_str()));
                     }
                 }
-                // Add branch protections if needed
                 if !repo.branch_protections.is_empty() {
-                    // Serialize properly
+                    let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("branch_protections", &repo.branch_protections)]))?;
+                    for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                 }
              }
              yaml_content.push_str("\n");
          }
 
-         // Add teams (sorted)
+         // Add teams (sorted), preserving scalar-looking names and member logins.
          let mut teams = config.teams;
          teams.sort_by(|a, b| a.name.cmp(&b.name));
+         for team in &mut teams { team.members.sort(); }
          if !teams.is_empty() {
-             yaml_content.push_str("teams:\n");
-             for team in &teams {
-                 yaml_content.push_str(&format!("- name: {}\n", team.name));
-                 yaml_content.push_str("  members:\n");
-                 let mut members = team.members.clone();
-                 members.sort();
-                 for member in &members {
-                     yaml_content.push_str(&format!("  - {}\n", member));
-                 }
-             }
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("teams", &teams)]))?);
              yaml_content.push_str("\n");
          }
 
@@ -1265,11 +1346,20 @@ impl GitHubClient {
          }
 
          // Never replace a config with one that wouldn't load: every later command, this one included, would refuse it.
-         Config::from_yaml_str(&yaml_content, config_path).map_err(|e| {
-             AppError::Config(format!("The config generated from the org doesn't load, so {config_path} is left as it is: {e}"))
-         })?;
+        let validated = Config::from_yaml_str(&yaml_content, config_path)
+            .and_then(|validated| {
+                check_archived(&validated)?;
+                check_access_levels(&validated)?;
+                Ok(validated)
+            })
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "The config generated from the org doesn't load, so {config_path} is left as it is: {e}"
+                ))
+            })?;
          if dry_run {
-             println!("Dry run: Would write the following config to {}:\n{}", config_path, yaml_content);
+             let preview = serde_yaml::to_string(&config_for_display(&validated))?;
+             println!("Dry run: Would write the following config to {} (webhook URLs and unclassified setting values redacted):\n{}", config_path, preview);
          } else {
              println!("Writing generated config to {}", config_path);
              let mut file = File::create(config_path).map_err(AppError::Io)?;
@@ -1287,7 +1377,7 @@ impl GitHubClient {
     /// one webhook per repo, which of a repo's webhooks to record. Without a default, the first webhook found is it.
     /// Also returns what couldn't be read and so is the file's, not GitHub's (a repo's webhook, ...), and what
     /// couldn't be read and isn't in the file, so the config doesn't record it.
-    async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<(Config, Vec<String>, Vec<String>)> {
+    async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<UnfilteredConfig> {
         let mut default_webhook = file
             .and_then(|file| file.default_webhook.clone())
             .map(|wh| WebhookConfig { events: sorted(&wh.events), ..wh });
@@ -1295,6 +1385,8 @@ impl GitHubClient {
          let mut repos = Vec::new();
         let mut unread = Vec::new();
         let mut unrecorded = Vec::new();
+        let mut access_observations = std::collections::BTreeMap::new();
+        let mut repository_observations = std::collections::BTreeMap::new();
         let actions = match self.read_org_actions().await {
             Ok(actions) => Some(actions),
             Err(e) => {
@@ -1314,12 +1406,32 @@ impl GitHubClient {
         let team_ids = self.team_ids().await?;
         let repo_url = format!("{}/orgs/{}/repos?per_page=100", self.api_url, self.org);
         let repo_json: Vec<serde_json::Value> = self.get_all(&repo_url).await?;
+        let mut admission_inventory = if file.and_then(|file| file.actions.as_ref()).is_some_and(|actions| actions.self_hosted_runners.is_some() || actions.approval_policy.is_some()) {
+            Some(repo_json.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<actions::AdmissionRepo>, _>>()
+                .map_err(|_| AppError::GitHubApi(format!("Invalid admission inventory from {repo_url}")))?)
+        } else {None};
 
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
+            if repo.get("private").is_some_and(|v| v.as_bool().is_none())
+                || repo.get("visibility").is_some_and(|v| v.as_str().is_none())
+                || repo.get("id").is_some_and(|v| !v.as_u64().is_some_and(|id| id > 0))
+                || repo.get("full_name").is_some_and(|v| !v.as_str().is_some_and(|full| full.eq_ignore_ascii_case(&format!("{}/{name}", self.org)))) {
+                return Err(AppError::GitHubApi(format!("Repo {name}: malformed inventory visibility or identity")));
+            }
+            actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
+            let inventory_archive = repo.get("archived").map(|value| value.as_bool().ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed inventory archive state")))).transpose()?;
+            let mut detail_evidence = (None, None);
+            let mut detail_archive = None;
+            let mut detail_id = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
+                    self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+                    detail_archive = archived(&full_settings, &name)?;
+                    detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
+                    let evidence = actions::detail_visibility(&name, &full_settings)?;
+                    detail_evidence = (evidence.0, evidence.1.map(str::to_string));
                     let mut manageable_settings = RepoSettings::new();
                     // Only include settings we typically manage
                     let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
@@ -1342,11 +1454,37 @@ impl GitHubClient {
                 }
             };
 
-            let visibility = if repo["private"].as_bool().unwrap_or(false) { Some("private".to_string()) } else { Some("public".to_string()) };
-            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name == name));
+            let archive = actions::reconcile_archive(&name, inventory_archive, detail_archive)?;
+            if archive.is_none() {unread.push(format!("{name} (archive state)"));}
+            if archive == Some(true) {settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true));}
+            if let Some(inventory) = admission_inventory.as_mut() {
+                actions::update_import_archive(inventory, &name, archive)?;
+            }
+            let visibility = actions::reconcile_visibility(&name,
+                (repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str())),
+                (detail_evidence.0, detail_evidence.1.as_deref()))?;
+            if !matches!(visibility.as_deref(), Some("public" | "private" | "internal")) {
+                return Err(AppError::GitHubApi(format!("Repo {name}: cannot verify live repository visibility for export/diff")));
+            }
+            let imported_id = repo.get("id").and_then(|value| value.as_u64()).or(detail_id);
+            if let Some(inventory) = admission_inventory.as_mut() {
+                actions::update_import_visibility(
+                    inventory,
+                    &name,
+                    imported_id,
+                    (
+                        visibility.as_deref().map(|v| v != "public"),
+                        visibility.as_deref(),
+                    ),
+                )?;
+            }
+            repository_observations.insert(name.to_ascii_lowercase(), actions::ImportedRepositoryObservation { id: imported_id, archived: archive, private: visibility.as_deref().map(|v| v != "public"), visibility: visibility.clone() });
+            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
-                match self.get_access_level(&name).await {
+                let observation = self.get_access_level(&name).await;
+                access_observations.insert(name.to_ascii_lowercase(), observation.as_ref().ok().cloned());
+                match observation {
                     Ok(level) if level != "none" => {
                         settings.insert(ACCESS_LEVEL.to_string(), serde_yaml::Value::String(level));
                     }
@@ -1423,6 +1561,7 @@ impl GitHubClient {
             };
 
             repos.push(Repo {
+                actions: None,
                 name,
                 settings,
                 visibility,
@@ -1469,7 +1608,8 @@ impl GitHubClient {
             }
         }
 
-        let config = Config {
+        let mut config = Config {
+            runner_groups: None,
             org: self.org.clone(),
             actions,
             repos,
@@ -1481,7 +1621,17 @@ impl GitHubClient {
             // GitHub can't say which labels are the defaults: the file does. `diff` compares them repo by repo.
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
-        Ok((config, unread, unrecorded))
+        let policy_observations = self.populate_actions_policy(&mut config, file, &mut unread, admission_inventory.as_deref()).await?;
+        actions::merge_imported_repository_observations(&mut repository_observations, policy_observations.repositories)?;
+        for repo in &mut config.repos {
+            if let Some(archive) = repository_observations.get(&repo.name.to_ascii_lowercase()).and_then(|known| known.archived) {
+                if archive { repo.settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true)); }
+                else { repo.settings.remove(ARCHIVED); }
+                let resolved = format!("{} (archive state)", repo.name);
+                unread.retain(|entry| entry != &resolved);
+            }
+        }
+        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations, repository_observations, workflow_observations: policy_observations.workflows })
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
@@ -1511,9 +1661,10 @@ impl GitHubClient {
         for repo in &config.repos {
             bypass_actors(&self.org, repo, &teams)?;
         }
-        if let Some(actions) = &config.actions {
-            self.sync_org_actions(actions, dry_run).await?;
-        }
+        let actions_plan = self.plan_actions_policy(&config).await?;
+        let creation_admission = actions_plan.2.clone();
+        let repository_observations = actions_plan.3.clone();
+        let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
         for team in &config.teams {
             info!("Processing team: {}", team.name);
             self.create_team(team, dry_run).await?;
@@ -1538,39 +1689,47 @@ impl GitHubClient {
             };
             // Before this repo's first write, created or not.
             check_access_level(repo, found.as_ref())?;
-            let mut current = match found {
-                Some(current) => current,
+            let (mut current, pattern_support) = match found {
+                Some(current) => (current, None),
                 None => {
-                    self.create_repo(repo, dry_run).await?;
+                    if actions::requires_existing_security_scope(&config, repo, &repository_observations)? {
+                        return Err(actions::missing_security_scope(repo));
+                    }
+                    if !dry_run {
+                        self.verify_creation_admission(repo, creation_admission.as_ref()).await?;
+                    }
+                    let pattern_support = self.create_repo(repo, dry_run).await?;
                     if dry_run {
-                        // Nothing to read until it exists; the real run applies its settings right after creating it.
+                        // Nothing to read until it exists; preview deferred security policy too.
+                        self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, true).await?;
+                        self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, true).await?;
                         continue;
                     }
-                    self.get_repo_settings(&repo.name).await?
+                    (self.get_repo_settings(&repo.name).await?, pattern_support)
                 }
             };
-            // The access level exists only on private repos. Read it only when the config names it, so it's written
-            // only when it differs. A repo the settings make private now has none to read: it's written after the
-            // visibility PATCH (URL order, see `update_repo_settings`).
-            let now_public = current.get("visibility").and_then(|v| v.as_str()) == Some("public");
+            self.verify_repository_observation_before_apply(repo, &mut current, &repository_observations)?;
+            actions::detail_visibility(&repo.name, &current)?;
             let skip_access = ends_public(repo, Some(&current))? == Some(true);
-            if repo.settings.contains_key(ACCESS_LEVEL) && !now_public {
-                let level = self.get_access_level(&repo.name).await?;
-                current.insert(ACCESS_LEVEL.to_string(), serde_yaml::Value::String(level));
+            let is_archived = archived(&current, &repo.name)? == Some(true);
+            let archive_target = archived(&repo.settings, &repo.name)?;
+            if is_archived && archive_target != Some(false) {
+                let hint = if archive_target.is_none() { format!(" Set `{ARCHIVED}: false` to unarchive it.") } else { String::new() };
+                info!("Skipping {}/{}: it is archived, so its settings and webhook are left as they are.{}", self.org, repo.name, hint);
+                continue;
             }
-            match (archived(&current, &repo.name)? == Some(true), archived(&repo.settings, &repo.name)?) {
-                (true, Some(false)) => self.set_archived(&repo.name, false, dry_run).await?,
-                (true, desired) => {
-                    let hint = if desired.is_none() { format!(" Set `{ARCHIVED}: false` to unarchive it.") } else { String::new() };
-                    info!("Skipping {}/{}: it is archived, so its settings and webhook are left as they are.{}", self.org, repo.name, hint);
-                    continue;
-                }
-                (false, Some(true)) => to_archive.push(repo.name.as_str()),
-                (false, _) => {}
+            let settings_filter = |k: &str| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL);
+            let observed = self.observe_actions_before_update(repo, &current, settings_filter, pattern_support.as_ref()).await?;
+            if is_archived {
+                self.set_archived(&repo.name, false, dry_run).await?;
+            } else if archive_target == Some(true) {
+                to_archive.push(repo.name.as_str());
             }
+            self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::Ready, dry_run).await?;
             // Auto-merge goes on only after the ruleset that gates it, so a failed ruleset write never leaves PRs
             // merging with no checks. A public repo's `access_level: none` has nothing to write.
-            self.update_repo_settings(repo, &current, |k| k != ALLOW_AUTO_MERGE && !(skip_access && k == ACCESS_LEVEL), dry_run).await?;
+            self.update_repo_settings_observed(repo, &current, settings_filter, &observed, dry_run).await?;
+            self.apply_repo_actions(&pending_actions, &repo.name, actions::RepoPolicyStage::SettingsApplied, dry_run).await?;
             if let Some(webhook) = repo.webhook.as_ref() {
                 self.manage_webhooks(&repo.name, webhook, dry_run).await?;
             }
@@ -1608,13 +1767,26 @@ impl GitHubClient {
     pub async fn diff(&self, config_path: &str) -> AppResult<bool> {
         info!("Generating diff between full GitHub org state and local config: {} (this matches what sync-from-github would write)", config_path);
 
-        // --- Step 1: Load original local config ---
         let local_config = crate::config::Config::from_file_with_defaults(config_path, None)?;
-        check_archived(&local_config)?;
+        self.diff_config(&local_config).await
+    }
+
+    /// Diff the same parsed snapshot that selected the client's organization.
+    pub async fn diff_config(&self, local_config: &Config) -> AppResult<bool> {
+        let validated = Config::from_yaml_str(
+            &serde_yaml::to_string(local_config)?,
+            "parsed diff configuration",
+        )?;
+        let local_config = &validated;
+        if !local_config.org.eq_ignore_ascii_case(&self.org) {
+            return Err(AppError::Config(format!("Config organization {} does not match client organization {}", local_config.org, self.org)));
+        }
+        check_archived(local_config)?;
+        check_access_levels(local_config)?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let (github_config, mut unread, _) = self.generate_unfiltered_config_from_org(Some(&local_config)).await?;
+        let UnfilteredConfig { config: github_config, mut unread, access_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
@@ -1645,16 +1817,57 @@ impl GitHubClient {
         // GitHub's side leaves out defaults such as `archived: false`; where the local config names one, show the
         // real value. A repo archived on GitHub whose config leaves `archived` out still shows `- archived: true`:
         // like any setting, that's what sync-from-org would add.
-        for local in &diff_local_config.repos {
+        for local in &mut diff_local_config.repos {
             if let Some(remote) = diff_github_config.repos.iter_mut().find(|r| r.name == local.name) {
                 for (key, default) in omitted_defaults().into_iter().filter(|(k, _)| local.settings.contains_key(*k)) {
                     remote.settings.entry(key.to_string()).or_insert(default);
+                }
+                // Compare runtime visibility aliases using exact reconciled visibility:
+                // GitHub's private:true also describes internal repositories.
+                if let Some(target) = actions::requested_visibility(local)?.map(str::to_string) {
+                    let live = remote.visibility.clone().ok_or_else(|| AppError::GitHubApi(format!("Repo {}: unable to compare runtime visibility", local.name)))?;
+                    local.settings.remove("private");
+                    local.settings.insert("visibility".into(), serde_yaml::Value::String(target));
+                    remote.settings.remove("private");
+                    remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
+                }
+                if actions::has_actions_settings(local) {
+                    let mut request = local.clone();
+                    if request.settings.contains_key(ACCESS_LEVEL) {
+                        if let Some(observed) = access_observations.get(&remote.name.to_ascii_lowercase()) {
+                            // Keep a failed observation unresolved; do not retry or mistake retained intent for live state.
+                            request.settings.remove(ACCESS_LEVEL);
+                            if let Some(level) = observed {
+                                remote.settings.insert(ACCESS_LEVEL.into(), serde_yaml::Value::String(level.clone()));
+                            }
+                        }
+                    }
+                    match self.read_declared_actions_settings(&request, remote.visibility.as_deref() == Some("public"), actions::ActionsSettingsRead::Verify).await {
+                        Ok(settings) => remote.settings.extend(settings),
+                        Err(error) => {
+                            error!("Repo {}: cannot compare Actions settings: {}", local.name, error);
+                            unread.push(format!("{} (Actions settings)", local.name));
+                        }
+                    }
+                    if let Some(value) = local.settings.get_mut("patterns_allowed") {
+                        *value = actions::checked_actions_setting(&local.name, "patterns_allowed", value)?;
+                    }
                 }
             }
         }
         // A config without `actions` leaves them alone, so there is nothing to compare.
         if diff_local_config.actions.is_none() {
             diff_github_config.actions = None;
+        }
+        for cfg in [&mut diff_local_config, &mut diff_github_config] {
+            if let Some(policy) = cfg.actions.as_mut().and_then(|a| a.self_hosted_runners.as_mut()) {
+                for name in &mut policy.selected_repositories { name.make_ascii_lowercase(); }
+                policy.selected_repositories.sort();
+            }
+            if let Some(groups) = cfg.runner_groups.as_mut() {
+                groups.sort_by(|a, b| a.name.cmp(&b.name));
+                for group in groups { group.selected_workflows.sort(); }
+            }
         }
         // Required checks and their bypass list are sets: their order means nothing.
         for repo in diff_local_config.repos.iter_mut().chain(diff_github_config.repos.iter_mut()) {
@@ -1689,8 +1902,13 @@ impl GitHubClient {
         let github_yaml = serde_yaml::to_string(&diff_github_config)?;
         let local_yaml = serde_yaml::to_string(&diff_local_config)?;
 
-        // Compute and print diff
-        let diff = TextDiff::from_lines(&github_yaml, &local_yaml);
+        // Compare complete intent; display-only redaction must never hide drift.
+        let has_diffs = github_yaml != local_yaml;
+        let webhook_url_changes = webhook_url_change_descriptions(&diff_github_config, &diff_local_config);
+        let setting_changes = redacted_setting_change_descriptions(&diff_github_config, &diff_local_config);
+        let github_display = serde_yaml::to_string(&config_for_display(&diff_github_config))?;
+        let local_display = serde_yaml::to_string(&config_for_display(&diff_local_config))?;
+        let diff = TextDiff::from_lines(&github_display, &local_display);
 
         // Corrected: Bind the configured builder to ensure it lives long enough
         let mut unified_diff = diff.unified_diff();
@@ -1698,12 +1916,10 @@ impl GitHubClient {
             .context_radius(3)                           // Configure it
             .header("GitHub (Normalized)", "Local Config (Normalized)"); // Configure it further
 
-        let mut has_diffs = false;
         let mut output_buffer = String::new();
 
         // Iterate using the named builder instance
         for hunk in unified_diff_builder.iter_hunks() { // Now using the variable that lives long enough
-            has_diffs = true;
             output_buffer.push_str(&format!(
                 "@@ {} @@\n",
                 hunk.header()
@@ -1725,6 +1941,8 @@ impl GitHubClient {
             println!("+++ Local Config (Normalized)"); // Adjusted header
             print!("{}", output_buffer);
         }
+        for change in webhook_url_changes { println!("{change}"); }
+        for change in setting_changes { println!("{change}"); }
         if !label_drift.is_empty() {
             println!("Labels sync would write:");
             for change in &label_drift {
@@ -1733,12 +1951,179 @@ impl GitHubClient {
         }
         // Those repos match above only because their webhook came from the file: that says nothing about GitHub.
         if !unread.is_empty() {
-            println!("Not compared, because they couldn't be read: {}", unread.join(", "));
+            println!("Unresolved live state (unread settings or effective policy drift): {}", unread.join(", "));
         }
         Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty())
     }
 }
 
+
+/// A human-readable marker never contains webhook capability paths or URL credentials.
+fn redacted_webhook_url(value: &str) -> String {
+    match reqwest::Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+    {
+        Some(host) => format!("<redacted webhook URL; host: {host}>"),
+        None => "<redacted webhook URL>".into(),
+    }
+}
+
+/// Clone display data without changing full export intent or resolving default membership.
+fn config_for_display(config: &Config) -> Config {
+    let mut display = config.clone();
+    if let Some(webhook) = display.default_webhook.as_mut() {
+        webhook.url = redacted_webhook_url(&webhook.url);
+    }
+    for repo in &mut display.repos {
+        for (key, value) in &mut repo.settings {
+            *value = setting_for_display(key, value);
+        }
+        if let Some(webhook) = repo.webhook.as_mut() {
+            webhook.url = redacted_webhook_url(&webhook.url);
+        }
+    }
+    display
+}
+
+/// The extensible API mapping has no sensitivity metadata. Only audited policy
+/// shapes are printable; new mappings and arbitrary nested values default to redaction.
+fn setting_is_displayable(key: &str, value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match (key, value) {
+        (
+            "allow_auto_merge"
+            | "allow_forking"
+            | "allow_merge_commit"
+            | "allow_rebase_merge"
+            | "allow_squash_merge"
+            | "allow_update_branch"
+            | "archived"
+            | "delete_branch_on_merge"
+            | "has_issues"
+            | "has_projects"
+            | "has_wiki"
+            | "is_template"
+            | "private"
+            | "use_squash_pr_title_as_default"
+            | "web_commit_signoff_required"
+            | "enabled"
+            | "github_owned_allowed"
+            | "verified_allowed"
+            | "can_approve_pull_request_reviews",
+            Value::Bool(_),
+        ) => true,
+        ("visibility", Value::String(value)) => {
+            matches!(value.as_str(), "public" | "private" | "internal")
+        }
+        ("allowed_actions", Value::String(value)) => {
+            matches!(value.as_str(), "all" | "local_only" | "selected")
+        }
+        ("access_level", Value::String(value)) => matches!(
+            value.as_str(),
+            "none" | "user" | "organization" | "enterprise"
+        ),
+        ("default_workflow_permissions", Value::String(value)) => {
+            matches!(value.as_str(), "read" | "write")
+        }
+        _ => false,
+    }
+}
+
+fn setting_for_display(key: &str, value: &serde_yaml::Value) -> serde_yaml::Value {
+    if setting_is_displayable(key, value) {
+        value.clone()
+    } else {
+        serde_yaml::Value::String("<redacted setting value>".into())
+    }
+}
+
+/// Retain explicit drift for hidden values without printing opaque nested keys.
+fn redacted_setting_change_descriptions(live: &Config, desired: &Config) -> Vec<String> {
+    let mut changes = Vec::new();
+    let names: std::collections::BTreeSet<_> = live
+        .repos
+        .iter()
+        .chain(&desired.repos)
+        .map(|repo| repo.name.as_str())
+        .collect();
+    for name in names {
+        let old = live
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .map(|repo| &repo.settings);
+        let new = desired
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .map(|repo| &repo.settings);
+        let keys: std::collections::BTreeSet<_> = old
+            .into_iter()
+            .chain(new)
+            .flat_map(|settings| settings.keys())
+            .collect();
+        for key in keys {
+            let old = old.and_then(|settings| settings.get(key));
+            let new = new.and_then(|settings| settings.get(key));
+            if old != new
+                && old
+                    .into_iter()
+                    .chain(new)
+                    .any(|value| !setting_is_displayable(key, value))
+            {
+                changes.push(format!(
+                    "Redacted setting differs for repository {name}: {key}"
+                ));
+            }
+        }
+    }
+    changes
+}
+
+/// Name URL changes even when their display markers are identical on the same host.
+fn webhook_url_change_descriptions(live: &Config, desired: &Config) -> Vec<String> {
+    let describe = |label: &str, old: Option<&WebhookConfig>, new: Option<&WebhookConfig>| {
+        if old.map(|hook| hook.url.as_str()) == new.map(|hook| hook.url.as_str()) {
+            return None;
+        }
+        let endpoint = |hook: Option<&WebhookConfig>| {
+            hook.map(|hook| redacted_webhook_url(&hook.url))
+                .unwrap_or_else(|| "<none>".into())
+        };
+        Some(format!(
+            "Webhook URL differs for {label}: {} -> {} (credential details redacted)",
+            endpoint(old),
+            endpoint(new)
+        ))
+    };
+    let mut changes = Vec::new();
+    changes.extend(describe(
+        "default webhook",
+        live.default_webhook.as_ref(),
+        desired.default_webhook.as_ref(),
+    ));
+    let names: std::collections::BTreeSet<_> = live
+        .repos
+        .iter()
+        .chain(&desired.repos)
+        .map(|repo| repo.name.as_str())
+        .collect();
+    for name in names {
+        let old = live
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .and_then(|repo| repo.webhook.as_ref());
+        let new = desired
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .and_then(|repo| repo.webhook.as_ref());
+        changes.extend(describe(&format!("repository {name}"), old, new));
+    }
+    changes
+}
 
 /// `events` in the order configs and comparisons use: GitHub's own order means nothing.
 fn sorted(events: &[String]) -> Vec<String> {
@@ -1762,16 +2147,160 @@ fn webhook_change(org: &str, repo: &str, existing: Option<&WebhookResponse>, web
     })
 }
 
-/// The `rel="next"` URL of GitHub's `Link` header, if there is a next page.
-fn next_page(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let link = headers.get(reqwest::header::LINK)?.to_str().ok()?;
-    link.split(',').find_map(|part| {
-        let (url, params) = part.split_once(';')?;
-        params
-            .split(';')
-            .any(|p| p.trim() == r#"rel="next""#)
-            .then(|| url.trim().trim_start_matches('<').trim_end_matches('>').to_string())
-    })
+/// Split Link list/parameter syntax without splitting quoted text or URI references.
+fn link_parts(value: &str, separator: char) -> AppResult<Vec<&str>> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut angle, mut escaped) = (0, false, false, false);
+    for (index, character) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' if !angle => quoted = !quoted,
+            '<' if !quoted => {
+                if angle {
+                    return Err(AppError::GitHubApi(
+                        "Invalid Link pagination metadata".into(),
+                    ));
+                }
+                angle = true;
+            }
+            '>' if !quoted => {
+                if !angle {
+                    return Err(AppError::GitHubApi(
+                        "Invalid Link pagination metadata".into(),
+                    ));
+                }
+                angle = false;
+            }
+            '\r' | '\n' => {
+                return Err(AppError::GitHubApi(
+                    "Invalid Link pagination metadata".into(),
+                ))
+            }
+            character if character == separator && !quoted && !angle => {
+                parts.push(&value[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if quoted || angle || escaped {
+        return Err(AppError::GitHubApi(
+            "Invalid Link pagination metadata".into(),
+        ));
+    }
+    parts.push(&value[start..]);
+    Ok(parts)
+}
+
+fn link_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+fn link_parameter_value(value: &str) -> AppResult<String> {
+    let invalid = || AppError::GitHubApi("Invalid Link pagination metadata".into());
+    if let Some(inner) = value.strip_prefix('"') {
+        let inner = inner.strip_suffix('"').ok_or_else(invalid)?;
+        let mut decoded = String::new();
+        let mut characters = inner.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' => decoded.push(characters.next().ok_or_else(invalid)?),
+                '"' | '\r' | '\n' => return Err(invalid()),
+                character => decoded.push(character),
+            }
+        }
+        Ok(decoded)
+    } else if link_token(value) {
+        Ok(value.to_string())
+    } else {
+        Err(invalid())
+    }
+}
+
+/// Read every Link field; an unverifiable continuation must never mean completion.
+fn next_page(headers: &reqwest::header::HeaderMap) -> AppResult<Option<String>> {
+    let invalid = || AppError::GitHubApi("Invalid Link pagination metadata".into());
+    let mut next: Option<String> = None;
+    for field in headers.get_all(reqwest::header::LINK).iter() {
+        for entry in link_parts(field.to_str().map_err(|_| invalid())?, ',')? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (target, parameters) = entry
+                .strip_prefix('<')
+                .and_then(|s| s.split_once('>'))
+                .ok_or_else(invalid)?;
+            if target.is_empty() || target.contains(['<', '"']) {
+                return Err(invalid());
+            }
+            let parameters = parameters.trim();
+            if !parameters.is_empty() && !parameters.starts_with(';') {
+                return Err(invalid());
+            }
+            let mut relation = None;
+            let mut anchored = false;
+            for parameter in link_parts(parameters.strip_prefix(';').unwrap_or(""), ';')? {
+                let parameter = parameter.trim();
+                if parameter.is_empty() {
+                    if parameters.is_empty() {
+                        continue;
+                    }
+                    return Err(invalid());
+                }
+                let (name, value) = parameter
+                    .split_once('=')
+                    .map_or((parameter, None), |(name, value)| {
+                        (name.trim(), Some(value.trim()))
+                    });
+                if !link_token(name) {
+                    return Err(invalid());
+                }
+                let value = value.map(link_parameter_value).transpose()?;
+                if name.eq_ignore_ascii_case("rel") {
+                    if relation.is_some() {
+                        return Err(invalid());
+                    }
+                    let value = value.ok_or_else(invalid)?;
+                    if value.trim().is_empty() || value.split_ascii_whitespace().any(|relation| {
+                        let registered = relation.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                            && relation.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'));
+                        !registered && reqwest::Url::parse(relation).is_err()
+                    }) {
+                        return Err(invalid());
+                    }
+                    relation = Some(value);
+                }
+                if name.eq_ignore_ascii_case("anchor") {
+                    anchored = true;
+                }
+            }
+            // RFC 8288 requires rel on each link-value. Missing metadata cannot
+            // establish that a GitHub inventory is complete.
+            let relation = relation.ok_or_else(invalid)?;
+            if relation.split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("next")) {
+                if anchored {
+                    return Err(AppError::GitHubApi(
+                        "Cannot verify an anchored Link pagination context".into(),
+                    ));
+                }
+                if next.as_deref().is_some_and(|existing| existing != target) {
+                    return Err(AppError::GitHubApi(
+                        "Conflicting Link pagination continuations".into(),
+                    ));
+                }
+                next = Some(target.to_string());
+            }
+        }
+    }
+    Ok(next)
 }
 
 #[cfg(test)]
@@ -1779,6 +2308,44 @@ mod tests {
     use super::*;
     use mockito;
     use tokio;
+
+    #[test]
+    fn link_pagination_reads_all_fields_and_valid_relation_syntax() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        let mut headers = HeaderMap::new();
+        assert_eq!(next_page(&headers).expect("no Link"), None);
+        headers.append(LINK, HeaderValue::from_static(r#"</extension>; rel="https://example.test/relation,a""#));
+        assert_eq!(next_page(&headers).expect("extension URI relation"), None);
+        headers.append(LINK, HeaderValue::from_static(r#"</previous>; rel="prev"; title="a,b;c", </last>; rel=last"#));
+        headers.append(LINK, HeaderValue::from_static(r#"</next?items=a,b>; ReL="prev NEXT"; title="escaped \"comma,semicolon;""#));
+        assert_eq!(next_page(&headers).expect("all fields and quoted delimiters"), Some("/next?items=a,b".into()));
+        headers.append(LINK, HeaderValue::from_static("</next?items=a,b>; rel=NEXT"));
+        assert_eq!(next_page(&headers).expect("identical next links agree"), Some("/next?items=a,b".into()));
+        headers.append(LINK, HeaderValue::from_static("</other>; rel=next"));
+        assert!(next_page(&headers).expect_err("conflicting continuations").to_string().contains("Conflicting"));
+    }
+
+    #[test]
+    fn malformed_link_pagination_is_an_error_instead_of_completion() {
+        use reqwest::header::{HeaderMap, HeaderValue, LINK};
+        for value in [
+            "</next>; rel=\"next", "</next>; rel=", "</next>; rel=\"\"",
+            "</next>; rel=\"next,next\"", "</next>; rel=\"next;prev\"",
+            "</next>; rel=\"   \"", "</next>; rel=\"next_next\"",
+            "</next>", "</next>; title=\"next page\"", "</next>; anchor=\"/next\"",
+            "next; rel=next", "</next> rel=next", "</next>; rel=next; rel=prev",
+            "</next>; rel=next;", "</next>; rel=next; anchor=\"/other\"",
+            "<broken", "></next>; rel=next", "</next>; rel=next; title=bad value",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.append(LINK, HeaderValue::from_static("</previous>; rel=prev"));
+            headers.append(LINK, HeaderValue::from_str(value).expect("header"));
+            assert!(next_page(&headers).is_err(), "must refuse malformed/unsupported metadata: {value}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.append(LINK, HeaderValue::from_bytes(b"</next>; rel=\"\xff\"").expect("opaque header"));
+        assert!(next_page(&headers).is_err());
+    }
 
     #[tokio::test]
     async fn test_github_client_new() {
@@ -1884,8 +2451,9 @@ mod tests {
             }
         }
         let page = |n: usize| if n == 1 { "/orgs/o/repos?per_page=100".to_string() } else { format!("/orgs/o/repos?per_page=100&page={n}") };
+        let mut inventory = Vec::new();
         for (i, (name, fields)) in repos.iter().enumerate() {
-            let mut repo = json!({"name": name, "private": false, "visibility": "public", "archived": false,
+            let mut repo = json!({"id": i + 1, "name": name, "full_name": format!("o/{name}"), "private": false, "visibility": "public", "archived": false,
                 "allow_merge_commit": false, "allow_squash_merge": true, "allow_rebase_merge": true});
             for (key, value) in fields.as_object().expect("repo fields") {
                 repo[key] = value.clone();
@@ -1894,6 +2462,7 @@ mod tests {
                 let url = format!("/repos/o/{name}/actions/permissions/access");
                 mocks.push(server.mock("GET", url.as_str()).with_body(json!({ ACCESS_LEVEL: level }).to_string()).create_async().await);
             }
+            inventory.push(repo.clone());
             let mut list = server.mock("GET", page(i + 1).as_str()).with_body(json!([{"name": name, "private": repo["private"]}]).to_string());
             if i + 1 < repos.len() {
                 list = list.with_header("link", &format!(r#"<{0}{1}>; rel="next", <{0}{2}>; rel="last""#, server.url(), page(i + 2), page(repos.len())));
@@ -1905,6 +2474,7 @@ mod tests {
                 mocks.extend(mock_rulesets(server, name, rulesets).await);
             }
         }
+        mocks.push(server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!(inventory).to_string()).create_async().await);
         mocks
     }
 
@@ -2428,6 +2998,9 @@ assignments:
     #[tokio::test]
     async fn sync_creates_a_missing_repo_and_a_dry_run_only_says_so() {
         let mut server = mockito::Server::new_async().await;
+        // Organization defaults alone do not make a repository policy-managed.
+        let _defaults = server.mock("GET", "/orgs/o/actions/permissions/workflow")
+            .with_body(r#"{"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}"#).create_async().await;
         // Missing for the dry run and for the real run's first read; there once created.
         let _missing = server.mock("GET", "/repos/o/new").with_status(404).with_body(r#"{"message":"Not Found"}"#).expect(2).create_async().await;
         let _created = server.mock("GET", "/repos/o/new")
@@ -2437,7 +3010,7 @@ assignments:
         let writes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let _post = record(&mut server, &writes, "POST", "/orgs/o/repos").await;
         let _patch = record(&mut server, &writes, "PATCH", "/repos/o/new").await;
-        let config = write_file("org: o\nrepos:\n- name: new\n  visibility: private\n  settings: {allow_auto_merge: true}\n");
+        let config = write_file("org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: true}\nrepos:\n- name: new\n  visibility: private\n  settings: {allow_auto_merge: true}\n");
         let path = config.path().to_str().expect("utf-8 path");
 
         client(&server).sync(path, true).await.expect("dry run");
@@ -2601,6 +3174,9 @@ assignments:
     #[tokio::test]
     async fn visibility_changes_are_checked_up_front_and_ordered_before_the_access_level() {
         let mut server = mockito::Server::new_async().await;
+        // Publishing a private repo now verifies repository-runner admission first.
+        let _runner_policy = server.mock("GET", "/orgs/o/actions/permissions/self-hosted-runners")
+            .with_body(r#"{"enabled_repositories":"none"}"#).create_async().await;
         let private = |level: &str| json!({"private": true, "visibility": "private", ACCESS_LEVEL: level});
         // `by_private` and `by_visibility` are public, so they have no access level to read: none is mocked.
         let repos = [("by_private", json!({})), ("by_visibility", json!({})), ("closing", private("organization")), ("quiet", private("none"))];
@@ -3101,5 +3677,900 @@ assignments:
         let body = r#"[{"url": "u", "config": {"url": "http://example.com", "content_type": "json"}, "events": []}]"#;
         let err = serde_json::from_str::<Vec<WebhookResponse>>(body).expect_err("a hook without an id must not parse");
         assert!(err.to_string().contains("missing field `id`"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod webhook_preview_tests {
+    use super::*;
+
+    const CHILD_API: &str = "GH_CONFIG_PREVIEW_TEST_API";
+    const CHILD_CASE: &str = "GH_CONFIG_PREVIEW_TEST_CASE";
+    const TEST: &str = "github::webhook_preview_tests::previews_redact_webhook_capabilities_without_changing_export_or_drift";
+    const TOKEN: &str = "SYNTHETIC_PREVIEW_PATH_CREDENTIAL";
+    const PASSWORD: &str = "SYNTHETIC_PREVIEW_PASSWORD";
+    const QUERY: &str = "SYNTHETIC_PREVIEW_QUERY_CREDENTIAL";
+    const FRAGMENT: &str = "SYNTHETIC_PREVIEW_FRAGMENT_CREDENTIAL";
+
+    fn hook_url() -> String {
+        format!("https://synthetic-user:{PASSWORD}@discord.com/api/webhooks/7/{TOKEN}?signature={QUERY}#{FRAGMENT}")
+    }
+
+    fn credential_settings() -> RepoSettings {
+        serde_yaml::from_value(
+            serde_yaml::to_value(json!({
+                "vcs_password": PASSWORD,
+                "oidc_token": TOKEN,
+                "artifact_url": hook_url(),
+                "client_payload": {(TOKEN): [{"credential": QUERY}, [FRAGMENT]]},
+                "allow_merge_commit": true
+            }))
+            .expect("settings value"),
+        )
+        .expect("settings")
+    }
+
+    async fn child(api: String, scenario: &str) {
+        env_logger::try_init().expect("isolated logger");
+        let client = GitHubClient {
+            client: GitHubHttp::new("synthetic-preview-auth"),
+            org: "o".into(),
+            api_url: api,
+        };
+        if scenario.starts_with("export_") {
+            let url = match scenario {
+                "export_invalid" => format!("relative/{TOKEN}?signature={QUERY}"),
+                "export_multiline" => format!("relative\n{TOKEN}: {QUERY}\n{FRAGMENT}"),
+                _ => hook_url(),
+            };
+            let scalar = serde_json::to_string(&url).expect("quoted URL");
+            let name = if scenario == "export_existing" {
+                "r"
+            } else {
+                "retained-r"
+            };
+            let webhook = format!("{{url: {scalar}, content_type: json, events: [push]}}");
+            let yaml = if scenario == "export_default" {
+                format!("org: o\ndefault_webhook: {webhook}\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  use_default_webhook: true\n")
+            } else {
+                format!("org: o\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  webhook: {webhook}\n")
+            };
+            let yaml = if scenario == "export_credentials" {
+                {
+                    let mut settings = credential_settings();
+                    settings.insert(
+                        "patterns_allowed".into(),
+                        serde_yaml::to_value(vec![hook_url()]).expect("opaque patterns"),
+                    );
+                    format!(
+                        "{yaml}  settings: {}\n",
+                        serde_json::to_string(&settings).expect("settings JSON")
+                    )
+                }
+            } else {
+                yaml
+            };
+            let file = tempfile::NamedTempFile::new().expect("config file");
+            std::fs::write(file.path(), &yaml).expect("write config");
+            let path = file.path().to_str().expect("path");
+            let declared = Config::from_file_with_defaults(path, None).expect("input config");
+            client
+                .generate_config_and_write(path, true)
+                .await
+                .expect("dry-run export");
+            assert_eq!(
+                std::fs::read_to_string(path).expect("unchanged source"),
+                yaml
+            );
+            println!("END_SYNTHETIC_PREVIEW");
+            client
+                .generate_config_and_write(path, false)
+                .await
+                .expect("full export");
+            let exported =
+                Config::from_file_with_defaults(path, None).expect("validated full export reload");
+            let repo = exported
+                .repos
+                .iter()
+                .find(|repo| repo.name == name)
+                .expect("retained repository");
+            assert_eq!(
+                repo.actions, declared.repos[0].actions,
+                "policy remains intact"
+            );
+            if scenario == "export_credentials" {
+                for (key, value) in credential_settings() {
+                    assert_eq!(
+                        repo.settings.get(&key),
+                        Some(&value),
+                        "file keeps original setting {key}"
+                    );
+                }
+            }
+            if scenario == "export_credentials" {
+                assert_eq!(
+                    repo.settings["patterns_allowed"],
+                    serde_yaml::to_value(vec![hook_url()]).expect("full pattern values")
+                );
+            }
+            if scenario == "export_default" {
+                assert_eq!(exported.default_webhook.as_ref().expect("default").url, url);
+                assert!(repo.use_default_webhook);
+            } else if scenario == "export_existing" {
+                assert!(
+                    exported
+                        .default_webhook
+                        .as_ref()
+                        .is_some_and(|hook| hook.url == url)
+                        || repo.webhook.as_ref().is_some_and(|hook| hook.url == url)
+                );
+            } else {
+                assert_eq!(
+                    repo.webhook.as_ref().expect("retained webhook").url,
+                    url,
+                    "file keeps exact capability URL bytes"
+                );
+            }
+        } else if scenario.starts_with("settings_") {
+            let repo = Repo {
+                name: "r".into(),
+                settings: credential_settings(),
+                ..serde_yaml::from_str("name: r").expect("repo")
+            };
+            client
+                .update_repo_settings(
+                    &repo,
+                    &RepoSettings::new(),
+                    |_| true,
+                    scenario == "settings_preview",
+                )
+                .await
+                .expect("settings update");
+        } else {
+            let snapshot = client
+                .generate_unfiltered_config_from_org(None)
+                .await
+                .expect("live snapshot");
+            assert!(
+                snapshot.unread.is_empty(),
+                "fixture must describe verified live state"
+            );
+            let mut desired = snapshot.config;
+            assert!(
+                desired.default_webhook.is_some(),
+                "live hook must be imported"
+            );
+            if scenario == "diff_credentials" {
+                desired.repos[0].settings.extend(credential_settings());
+            }
+            let mut url = hook_url();
+            if scenario == "diff_url" {
+                url.push_str("_changed");
+            }
+            if scenario == "diff_userinfo" {
+                url = url.replace(PASSWORD, &format!("{PASSWORD}_changed"));
+            }
+            if scenario == "diff_path" {
+                url = url.replace(TOKEN, &format!("{TOKEN}_changed"));
+            }
+            if scenario == "diff_query" {
+                url = url.replace(QUERY, &format!("{QUERY}_changed"));
+            }
+            if scenario == "diff_host" {
+                url = url.replace("discord.com", "other.example.invalid");
+            }
+            if let Some(hook) = desired.default_webhook.as_mut() {
+                hook.url.clone_from(&url);
+                if scenario == "diff_events" {
+                    hook.events.push("issues".into());
+                }
+            }
+            for repo in &mut desired.repos {
+                if let Some(hook) = repo.webhook.as_mut() {
+                    hook.url.clone_from(&url);
+                    if scenario == "diff_events" {
+                        hook.events.push("issues".into());
+                    }
+                }
+            }
+            assert_eq!(
+                client.diff_config(&desired).await.expect("ordinary diff"),
+                scenario != "diff_same",
+                "rendering must preserve full-value drift semantics"
+            );
+        }
+    }
+
+    async fn get(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        body: serde_json::Value,
+        count: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_header("authorization", "Bearer synthetic-preview-auth")
+            .with_body(body.to_string())
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    #[test]
+    fn extensible_settings_hide_opaque_values_and_preserve_hidden_drift() {
+        let marker = serde_yaml::Value::String("<redacted setting value>".into());
+        let opaque =
+            serde_yaml::to_value(json!({TOKEN: [{"credential": PASSWORD}, [QUERY, FRAGMENT]]}))
+                .expect("opaque");
+        for key in crate::api_mapping::repo_settings()
+            .keys()
+            .chain(std::iter::once(&"future_mapping"))
+        {
+            assert_eq!(
+                setting_for_display(key, &opaque),
+                marker,
+                "opaque values under {key}"
+            );
+            for value in [
+                serde_yaml::Value::String(TOKEN.into()),
+                serde_yaml::Value::Sequence(vec![opaque.clone()]),
+            ] {
+                assert_eq!(
+                    setting_for_display(key, &value),
+                    marker,
+                    "unexpected shapes under {key}"
+                );
+            }
+        }
+        for (key, text) in [
+            ("allow_merge_commit", "true"),
+            ("archived", "false"),
+            ("enabled", "true"),
+            ("allowed_actions", "selected"),
+            ("access_level", "enterprise"),
+            ("visibility", "private"),
+        ] {
+            let value = serde_yaml::from_str(text).expect("safe policy value");
+            assert_eq!(setting_for_display(key, &value), value, "safe policy {key}");
+        }
+        for text in [
+            format!("[{TOKEN}]"),
+            format!("[{}]", hook_url()),
+            format!("[!{TOKEN} true]"),
+            "[actions/checkout@v4]".into(),
+        ] {
+            let value = serde_yaml::from_str(&text).expect("opaque pattern values");
+            assert_eq!(setting_for_display("patterns_allowed", &value), marker);
+        }
+        let tagged = serde_yaml::from_str(&format!("!{TOKEN} true")).expect("tagged scalar");
+        assert_eq!(
+            setting_for_display("allow_merge_commit", &tagged),
+            marker,
+            "tags are opaque too"
+        );
+        let base =
+            Config::from_yaml_str("org: o\nrepos: [{name: r}]\n", "display test").expect("base");
+        for operation in ["change", "add", "remove", "same"] {
+            let mut live = base.clone();
+            let mut desired = base.clone();
+            if operation != "add" {
+                live.repos[0]
+                    .settings
+                    .insert("client_payload".into(), opaque.clone());
+            }
+            if operation != "remove" {
+                desired.repos[0].settings.insert(
+                    "client_payload".into(),
+                    if operation == "change" {
+                        serde_yaml::to_value(json!({TOKEN: [PASSWORD, FRAGMENT]})).expect("changed")
+                    } else {
+                        opaque.clone()
+                    },
+                );
+            }
+            let full_diff = serde_yaml::to_string(&live).expect("live")
+                != serde_yaml::to_string(&desired).expect("desired");
+            assert_eq!(full_diff, operation != "same");
+            let notices = redacted_setting_change_descriptions(&live, &desired);
+            assert_eq!(notices.is_empty(), operation == "same");
+            if operation != "same" {
+                assert_eq!(
+                    notices,
+                    ["Redacted setting differs for repository r: client_payload"]
+                );
+            }
+            let display = format!(
+                "{}{}{}",
+                serde_yaml::to_string(&config_for_display(&live)).expect("display live"),
+                serde_yaml::to_string(&config_for_display(&desired)).expect("display desired"),
+                notices.join("\n")
+            );
+            for canary in [TOKEN, PASSWORD, QUERY, FRAGMENT] {
+                assert!(!display.contains(canary));
+            }
+            if operation == "change" {
+                assert_eq!(
+                    serde_yaml::to_string(&config_for_display(&live)).expect("display"),
+                    serde_yaml::to_string(&config_for_display(&desired)).expect("display"),
+                    "same marker must not hide original drift"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn previews_redact_webhook_capabilities_without_changing_export_or_drift() {
+        if let Ok(api) = std::env::var(CHILD_API) {
+            child(api, &std::env::var(CHILD_CASE).expect("case")).await;
+            return;
+        }
+        for level in [None, Some("debug"), Some("trace")] {
+            for scenario in [
+                "export_credentials",
+                "diff_credentials",
+                "settings_preview",
+                "settings_apply",
+                "export_retained",
+                "export_default",
+                "export_existing",
+                "export_invalid",
+                "export_multiline",
+                "diff_url",
+                "diff_userinfo",
+                "diff_path",
+                "diff_query",
+                "diff_events",
+                "diff_same",
+                "diff_host",
+            ] {
+                let mut server = mockito::Server::new_async().await;
+                let mut mocks = Vec::new();
+                let reads = if scenario.starts_with("settings_") {
+                    0
+                } else {
+                    2
+                };
+                let existing = scenario == "export_existing" || scenario.starts_with("diff_");
+                mocks.push(get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), reads).await);
+                mocks.push(get(&mut server, "/orgs/o/teams?per_page=100", json!([]), reads).await);
+                mocks.push(
+                    get(
+                        &mut server,
+                        "/orgs/o/members?per_page=100",
+                        json!([]),
+                        reads,
+                    )
+                    .await,
+                );
+                let repo = json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false});
+                mocks.push(
+                    get(
+                        &mut server,
+                        "/orgs/o/repos?per_page=100",
+                        if existing {
+                            json!([repo.clone()])
+                        } else {
+                            json!([])
+                        },
+                        reads,
+                    )
+                    .await,
+                );
+                if existing {
+                    mocks.push(get(&mut server, "/repos/o/r", repo, reads).await);
+                    mocks.push(get(&mut server, "/repos/o/r/hooks?per_page=100", json!([{"id":9,"url":"https://api.github.com/repos/o/r/hooks/9","name":"web","active":true,"events":["push"],"config":{"url":hook_url(),"content_type":"json"}}]), reads).await);
+                    mocks.push(
+                        get(
+                            &mut server,
+                            "/repos/o/r/rulesets?includes_parents=false&per_page=100",
+                            json!([]),
+                            reads,
+                        )
+                        .await,
+                    );
+                    if scenario == "export_existing" {
+                        mocks.push(get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), reads).await);
+                    }
+                } else {
+                    mocks.push(
+                        server
+                            .mock("GET", "/repos/o/retained-r")
+                            .with_status(404)
+                            .expect(reads)
+                            .create_async()
+                            .await,
+                    );
+                }
+                if scenario.starts_with("settings_") {
+                    let settings = credential_settings();
+                    let count = usize::from(scenario == "settings_apply");
+                    for (method, path, body) in [
+                        ("PATCH", "/repos/o/r", json!({"allow_merge_commit":true})),
+                        (
+                            "POST",
+                            "/repos/o/r/dispatches",
+                            json!({"client_payload":serde_json::to_value(&settings["client_payload"]).expect("payload")}),
+                        ),
+                        (
+                            "POST",
+                            "/repos/o/r/pages/deployments",
+                            json!({"artifact_url":hook_url(),"oidc_token":TOKEN}),
+                        ),
+                        (
+                            "PATCH",
+                            "/repos/o/r/import",
+                            json!({"vcs_password":PASSWORD}),
+                        ),
+                    ] {
+                        mocks.push(
+                            server
+                                .mock(method, path)
+                                .match_body(mockito::Matcher::Json(body))
+                                .with_status(204)
+                                .expect(count)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                }
+                for method in ["GET", "POST", "PATCH", "PUT"] {
+                    mocks.push(
+                        server
+                            .mock(method, mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await,
+                    );
+                }
+                let mut command =
+                    tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+                command
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(CHILD_API, server.url())
+                    .env(CHILD_CASE, scenario)
+                    .env_remove("GH_TOKEN")
+                    .env_remove("GITHUB_TOKEN");
+                if let Some(level) = level {
+                    command.env("RUST_LOG", level);
+                } else {
+                    command.env_remove("RUST_LOG");
+                }
+                let output = command.output().await.expect("isolated preview subprocess");
+                assert!(
+                    output.status.success(),
+                    "{scenario}/{level:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let combined = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+                for canary in [TOKEN, PASSWORD, QUERY, FRAGMENT] {
+                    assert!(
+                        !combined.contains(canary),
+                        "webhook capability escaped in {scenario}/{level:?}"
+                    );
+                }
+                if scenario.starts_with("export_") {
+                    let start = stdout.find("Dry run:").expect("preview caption");
+                    let (_, yaml) = stdout[start..].split_once('\n').expect("preview YAML");
+                    let yaml = yaml
+                        .split("END_SYNTHETIC_PREVIEW")
+                        .next()
+                        .expect("preview boundary");
+                    let preview: serde_yaml::Value =
+                        serde_yaml::from_str(yaml).expect("readable preview");
+                    let name = if scenario == "export_existing" {
+                        "r"
+                    } else {
+                        "retained-r"
+                    };
+                    let repo = preview["repos"]
+                        .as_sequence()
+                        .expect("repositories")
+                        .iter()
+                        .find(|repo| repo["name"].as_str() == Some(name))
+                        .expect("retained repository is visible");
+                    assert_eq!(
+                        repo["actions"]["default_workflow_permissions"].as_str(),
+                        Some("read")
+                    );
+                    if scenario == "export_credentials" {
+                        assert_eq!(repo["settings"]["allow_merge_commit"].as_bool(), Some(true));
+                        for key in [
+                            "vcs_password",
+                            "oidc_token",
+                            "artifact_url",
+                            "client_payload",
+                        ] {
+                            assert_eq!(
+                                repo["settings"][key].as_str(),
+                                Some("<redacted setting value>")
+                            );
+                        }
+                    }
+                    assert!(yaml.contains("redacted"));
+                    if !matches!(scenario, "export_invalid" | "export_multiline") {
+                        assert!(yaml.contains("discord.com"));
+                    }
+                    if scenario == "export_default" {
+                        assert_eq!(repo["use_default_webhook"].as_bool(), Some(true));
+                    }
+                }
+                if matches!(
+                    scenario,
+                    "diff_url" | "diff_userinfo" | "diff_path" | "diff_query" | "diff_host"
+                ) {
+                    assert!(
+                        stdout.contains("Webhook URL differs for repository r"),
+                        "hidden URL changes must be explicit"
+                    );
+                    assert!(stdout.contains("redacted"));
+                }
+                if scenario == "diff_credentials" {
+                    assert!(
+                        stdout.contains("Redacted setting differs for repository r: vcs_password")
+                    );
+                }
+                for mock in mocks {
+                    mock.assert_async().await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod malformed_setting_output_tests {
+    use super::*;
+    const CHILD_API: &str = "GH_CONFIG_MALFORMED_TEST_API";
+    const TEST: &str = "github::malformed_setting_output_tests::malformed_settings_refuse_without_credential_output_or_io";
+    const CANARIES: [&str; 5] = [
+        "SYNTHETIC_VALIDATION_PATH",
+        "SYNTHETIC_VALIDATION_PASSWORD",
+        "SYNTHETIC_VALIDATION_QUERY",
+        "SYNTHETIC_VALIDATION_FRAGMENT",
+        "SYNTHETIC_VALIDATION_TAG",
+    ];
+    const OPERATIONS: [&str; 8] = [
+        "export-preview",
+        "export-file",
+        "diff-file",
+        "sync-preview",
+        "sync-apply",
+        "security-file",
+        "diff-snapshot",
+        "security-snapshot",
+    ];
+
+    struct Case {
+        key: &'static str,
+        yaml: String,
+        snapshot: bool,
+    }
+    fn cases() -> Vec<Case> {
+        let url = format!(
+            "https://user:{}@example.invalid/hooks/{}?signature={}#{}",
+            CANARIES[1], CANARIES[0], CANARIES[2], CANARIES[3]
+        );
+        let scalar = serde_json::to_string(&url).expect("quoted URL");
+        let object = json!({(CANARIES[0]):url});
+        let values = [
+            scalar.clone(),
+            object.to_string(),
+            json!([object, url]).to_string(),
+            format!("!{} {scalar}", CANARIES[4]),
+        ];
+        let mut rows = Vec::new();
+        for key in [
+            "patterns_allowed",
+            "enabled",
+            "github_owned_allowed",
+            "verified_allowed",
+            "allowed_actions",
+            "access_level",
+            "private",
+            "archived",
+            "visibility",
+        ] {
+            for value in &values {
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  settings: {{{key}: {value}}}\n"),
+                    snapshot: true,
+                });
+            }
+        }
+        for key in [
+            "default_workflow_permissions",
+            "can_approve_pull_request_reviews",
+        ] {
+            for value in &values {
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  settings: {{{key}: {value}}}\n"),
+                    snapshot: true,
+                });
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrepos:\n- name: r\n  actions: {{{key}: {value}}}\n"),
+                    snapshot: false,
+                });
+                let sibling = if key == "default_workflow_permissions" {
+                    "can_approve_pull_request_reviews: false"
+                } else {
+                    "default_workflow_permissions: read"
+                };
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nactions: {{{key}: {value}, {sibling}}}\n"),
+                    snapshot: false,
+                });
+            }
+        }
+        for value in [&values[0], &values[2], &values[3]] {
+            rows.push(Case {
+                key: "settings",
+                yaml: format!("org: o\nrepos:\n- name: r\n  settings: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "actions",
+                yaml: format!("org: o\nrepos:\n- name: r\n  actions: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "actions",
+                yaml: format!("org: o\nactions: {value}\n"),
+                snapshot: false,
+            });
+        }
+        rows.push(Case {
+            key: "settings",
+            yaml: format!("org: o\nrepos:\n- name: r\n  settings: {}\n", values[1]),
+            snapshot: true,
+        });
+        rows.push(Case {
+            key: "actions",
+            yaml: format!("org: o\nrepos:\n- name: r\n  actions: {}\n", values[1]),
+            snapshot: false,
+        });
+        rows.push(Case {
+            key: "actions",
+            yaml: format!("org: o\nactions: {}\n", values[1]),
+            snapshot: false,
+        });
+        rows.push(Case {key:"default_workflow_permissions",yaml:format!("org: o\nrepos:\n- name: {scalar}\n  settings: {{default_workflow_permissions: {scalar}}}\n"),snapshot:true});
+        for key in [
+            "allows_public_repositories",
+            "restricted_to_workflows",
+            "selected_workflows",
+            "name",
+        ] {
+            let defaults = [
+                ("name", "Default"),
+                ("allows_public_repositories", "false"),
+                ("restricted_to_workflows", "false"),
+                ("selected_workflows", "[]"),
+            ]
+            .into_iter()
+            .filter(|(field, _)| *field != key)
+            .map(|(field, value)| format!("{field}: {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+            for (index, value) in values.iter().enumerate() {
+                if key == "name" && (index == 0 || index == 3) {
+                    continue;
+                }
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrunner_groups: [{{{defaults}, {key}: {value}}}]\n"),
+                    snapshot: false,
+                });
+            }
+        }
+        for value in &values {
+            rows.push(Case {
+                key: "runner_groups",
+                yaml: format!("org: o\nrunner_groups: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "runner_groups",
+                yaml: format!("org: o\nrunner_groups: [{value}]\n"),
+                snapshot: false,
+            });
+            for key in ["approval_policy", "self_hosted_runners"] {
+                rows.push(Case { key: "actions", yaml: format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, {key}: {value}}}\n"), snapshot: false });
+            }
+        }
+        let duplicate = serde_json::to_string(CANARIES[0]).expect("quoted duplicate key");
+        for yaml in [
+            format!(
+                "org: o\nrepos: [{{name: r, settings: {{{duplicate}: true, {duplicate}: false}}}}]\n"
+            ),
+            format!("org: o\nrunner_groups: [{{{duplicate}: true, {duplicate}: false}}]\n"),
+            format!("org: o\nactions: {{{duplicate}: true, {duplicate}: false}}\n"),
+        ] {
+            rows.push(Case {
+                key: "invalid YAML",
+                yaml,
+                snapshot: false,
+            });
+        }
+        rows
+    }
+
+    async fn child(api: String) {
+        env_logger::try_init().expect("isolated logger");
+        let mut client = GitHubClient {
+            client: GitHubHttp::new("synthetic-validation-auth"),
+            org: "o".into(),
+            api_url: api,
+        };
+        let mut count = 0;
+        for (index, case) in cases().into_iter().enumerate() {
+            for operation in OPERATIONS {
+                if operation.ends_with("snapshot") && !case.snapshot {
+                    continue;
+                }
+                let file = tempfile::NamedTempFile::new().expect("file");
+                std::fs::write(file.path(), &case.yaml).expect("write");
+                let path = file.path().to_str().expect("path");
+                let result = match operation {
+                    "export-preview" => client.generate_config_and_write(path, true).await,
+                    "export-file" => client.generate_config_and_write(path, false).await,
+                    "diff-file" => client.diff(path).await.map(|_| ()),
+                    "sync-preview" => client.sync(path, true).await,
+                    "sync-apply" => client.sync(path, false).await,
+                    "security-file" => client.diff_security(path).await.map(|_| ()),
+                    _ => {
+                        let raw: Config = serde_yaml::from_str(&case.yaml)
+                            .expect("raw settings snapshot is representable");
+                        if operation == "diff-snapshot" {
+                            client.diff_config(&raw).await.map(|_| ())
+                        } else {
+                            client.diff_security_config(&raw).await.map(|_| ())
+                        }
+                    }
+                };
+                let error = result
+                    .expect_err("malformed declaration must be refused")
+                    .to_string();
+                log::error!("case {index}/{operation}: {error}");
+                assert!(
+                    error.contains(case.key),
+                    "useful setting context missing: {index}/{operation}: {error}"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(path).expect("source after refusal"),
+                    case.yaml
+                );
+                count += 1;
+            }
+        }
+        println!("CHECKED_VALIDATION_REFUSALS={count}");
+    }
+
+    #[test]
+    fn valid_settings_and_unrelated_diagnostics_keep_their_behavior() {
+        for (key, value) in [
+            ("enabled", "true"),
+            ("github_owned_allowed", "false"),
+            ("verified_allowed", "true"),
+            ("allowed_actions", "selected"),
+            ("access_level", "enterprise"),
+            ("patterns_allowed", "[z/*, a/*, z/*]"),
+            ("private", "true"),
+            ("archived", "false"),
+            ("visibility", "private"),
+        ] {
+            let config = Config::from_yaml_str(
+                &format!("org: o\nrepos: [{{name: r, settings: {{{key}: {value}}}}}]\n"),
+                "valid controls",
+            )
+            .expect("supported setting");
+            check_archived(&config).expect("archive shape");
+            check_access_levels(&config).expect("settings shape");
+            if key == "patterns_allowed" {
+                assert_eq!(
+                    actions::checked_actions_setting("r", key, &config.repos[0].settings[key])
+                        .expect("normalization"),
+                    serde_yaml::to_value(vec!["a/*", "z/*"]).expect("sorted unique")
+                );
+            }
+        }
+        for permissions in ["read", "write"] {
+            for approval in [false, true] {
+                let fields=format!("default_workflow_permissions: {permissions}, can_approve_pull_request_reviews: {approval}");
+                let canonical = Config::from_yaml_str(
+                    &format!("org: o\nrepos: [{{name: r, actions: {{{fields}}}}}]\n"),
+                    "canonical",
+                )
+                .expect("canonical policy");
+                let legacy = Config::from_yaml_str(
+                    &format!("org: o\nrepos: [{{name: r, settings: {{{fields}}}}}]\n"),
+                    "legacy",
+                )
+                .expect("legacy policy");
+                assert_eq!(canonical.repos[0].actions, legacy.repos[0].actions);
+                assert!(!legacy.repos[0]
+                    .settings
+                    .contains_key("default_workflow_permissions"));
+            }
+        }
+        let error = Config::from_yaml_str("org: o\nteam: []\n", "unknown field control")
+            .expect_err("unrelated unknown field refused")
+            .to_string();
+        assert!(error.contains("unknown field `team`") && error.contains("teams"));
+        let error = Config::from_yaml_str(
+            "org: o\nrepos: [{name: r, settings: {archive: true}}]\n",
+            "settings typo",
+        )
+        .expect_err("unknown setting refused")
+        .to_string();
+        assert!(
+            error.contains("repos[0].settings")
+                && error.contains("unknown setting")
+                && error.contains("archived")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_settings_refuse_without_credential_output_or_io() {
+        if let Ok(api) = std::env::var(CHILD_API) {
+            child(api).await;
+            return;
+        }
+        let expected: usize = cases()
+            .iter()
+            .map(|case| if case.snapshot { 8 } else { 6 })
+            .sum();
+        for level in [None, Some("debug"), Some("trace")] {
+            let mut server = mockito::Server::new_async().await;
+            let mut forbidden = Vec::new();
+            for method in ["GET", "HEAD", "POST", "PATCH", "PUT", "DELETE"] {
+                forbidden.push(
+                    server
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let mut command =
+                tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD_API, server.url())
+                .env_remove("GH_TOKEN")
+                .env_remove("GITHUB_TOKEN");
+            if let Some(level) = level {
+                command.env("RUST_LOG", level);
+            } else {
+                command.env_remove("RUST_LOG");
+            }
+            let output = command
+                .output()
+                .await
+                .expect("isolated validation subprocess");
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for canary in CANARIES {
+                assert!(
+                    !combined.contains(canary),
+                    "credential escaped in malformed refusal at {level:?}"
+                );
+            }
+            assert!(
+                output.status.success(),
+                "validation cases failed at {level:?}: {combined}"
+            );
+            assert!(combined.contains(&format!("CHECKED_VALIDATION_REFUSALS={expected}")));
+            for mock in forbidden {
+                mock.assert_async().await;
+            }
+        }
     }
 }

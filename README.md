@@ -224,7 +224,7 @@ repos:
 
 The top-level `visibility` is used only to create a repo: `sync` never changes an existing repo's visibility from it (`diff` and `sync-from-org` still compare and record it). To change an existing repo's visibility, set `settings.visibility` or `settings.private`; `sync` refuses the two when they contradict each other.
 
-`sync` creates a repo the config lists and GitHub doesn't have, with the config's `visibility`, then applies its settings, rulesets and team access. A missing repo without `visibility` is refused rather than guessed. `sync --dry-run` prints `Would create` and skips the rest of that repo, since there is nothing to read yet; every check that needs only the config runs for it too, before anything is written.
+`sync` creates a repo the config lists and GitHub doesn't have, with the config's `visibility` (`public`, `private`, or Enterprise `internal`), then applies its settings, rulesets and team access. A missing repo without `visibility` is refused rather than guessed. `sync --dry-run` prints `Would create` and skips the rest of that repo, since there is nothing to read yet; every check that needs only the config runs for it too, before anything is written.
 
 This also brings back a repo someone deleted on GitHub while the config still lists it: until the config drops it, the next `sync` recreates it empty, and the drift check then sees nothing to report. Remove a repo from `config.yaml` in the same change that deletes it. GitHub restores a deleted repo only while no other repo has its name, so restoring one that was recreated means deleting the empty one first.
 
@@ -277,7 +277,7 @@ actions:
 - The org's Actions workflow settings (GitHub's `/orgs/{org}/actions/permissions/workflow`). Both keys are required; leave the whole block out and `sync` leaves them alone and `diff` doesn't compare them.
 - `sync` reads them and writes both, with one PUT, only when they differ; `--dry-run` prints the change. It writes them after checking the config's bypass lists and before teams and repos.
 - The token needs the org's administration permission: a GitHub App needs **Organization permissions → Administration: Read** for `sync-from-org` and `diff` (GET) and **Read and write** for `sync` (PUT); a classic PAT needs `admin:org`. Grant it before adding the block.
-- `sync-from-org` records them. If they can't be read (no permission, an error, a response it doesn't understand), it logs the error and names them in its last line instead of reporting success. A file that has the block keeps it, and `diff` names the org and exits 1; a file without it stays without it, and `diff` doesn't compare them.
+- `sync-from-org` records them for a new file and preserves explicitly declared security intent in an existing file. `diff` continues to compare against live settings. If they can't be read (no permission, an error, a response it doesn't understand), it logs the error and names them in its last line instead of reporting success. A file that has the block keeps it, and `diff` names the org and exits 1; a file without it stays without it, and `diff` doesn't compare them.
 
 ### Webhooks
 
@@ -464,3 +464,31 @@ More detailed guides and examples can be found in the `docs/` directory.
 
 - See the [FAQ](docs/faq.md) for common questions.
 - Open an issue on [GitHub](https://github.com/gitkb/gh-config-cli/issues).
+
+### Runner access and fork workflow approval
+
+The optional `actions.approval_policy`, `actions.self_hosted_runners`, top-level `runner_groups`, and `repos[].actions` blocks declare security intent. See [the schema and security guard](docs/usage.md#actions-security-drift-guard).
+
+```yaml
+actions:
+  default_workflow_permissions: write # Preserve current private CI defaults while narrowing public repos individually.
+  can_approve_pull_request_reviews: true
+  approval_policy: all_external_contributors
+  self_hosted_runners:
+    enabled_repositories: selected
+    selected_repositories: [private-builds]
+runner_groups:
+  - name: Default
+    allows_public_repositories: false
+    restricted_to_workflows: false
+    selected_workflows: []
+repos:
+  - name: public-project
+    actions:
+      default_workflow_permissions: read
+      can_approve_pull_request_reviews: false
+```
+
+Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
+
+`sync --dry-run` validates all security reads/selections before any write. It manages only named existing runner groups and admits only explicitly selected existing private repositories to repository-level runners. A repository's runner admission is removed before this tool publishes it; a failed removal stops publication. This ordering assumes no other writer changes runner admission between the command's preflight reads and publication. A separate dry-run does not lock live settings or reserve its result for a later sync. Keep runner access checks outside PR-editable workflows. These settings enforce GitHub admission; a third-party provisioner's separate installation scope and billing controls must also be restricted.
