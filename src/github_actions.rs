@@ -390,7 +390,6 @@ struct LiveGroup {
     restricted_to_workflows: bool,
     #[serde(default, deserialize_with = "present_workflows")]
     selected_workflows: Option<Vec<String>>,
-    #[serde(default)]
     inherited: bool,
     #[serde(default)]
     workflow_restrictions_read_only: bool,
@@ -403,6 +402,23 @@ fn present_workflows<'de, D: serde::Deserializer<'de>>(
 }
 
 impl LiveGroup {
+    /// Enterprise inheritance establishes ownership; read-only status only limits writes.
+    fn verify_workflow_owners(&self, organization: &str, desired: &RunnerGroup) -> AppResult<()> {
+        if !self.inherited {
+            for selector in &desired.selected_workflows {
+                if !selector
+                    .split_once('/')
+                    .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(organization))
+                {
+                    return Err(AppError::Config(format!(
+                        "Runner group `{}` is organization-owned; selected workflow `{selector}` must belong to organization {organization}", self.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn policy(&self) -> AppResult<RunnerGroup> {
         Ok(RunnerGroup {
             name: self.name.clone(),
@@ -1765,6 +1781,7 @@ impl GitHubClient {
             }
             for desired in groups {
                 let live = unique_runner_group(&held, &desired.name)?;
+                live.verify_workflow_owners(&self.org, desired)?;
                 let mut desired = desired.clone();
                 desired.selected_workflows.sort();
                 if live.policy()? == desired {
@@ -2355,9 +2372,10 @@ impl GitHubClient {
                         declared
                             .iter()
                             .map(|g| {
-                                match unique_runner_group(&groups, &g.name)
-                                    .and_then(LiveGroup::policy)
-                                {
+                                match unique_runner_group(&groups, &g.name).and_then(|live| {
+                                    live.verify_workflow_owners(&self.org, g)?;
+                                    live.policy()
+                                }) {
                                     Ok(policy) => policy,
                                     Err(error) => {
                                         unread.push(format!("runner group `{}`: {error}", g.name));
@@ -2853,8 +2871,8 @@ mod tests {
         )
         .await;
         let _groups = get(&mut server, GROUPS, json!({"total_count": 2, "runner_groups": [
-            {"id": 1, "name": "Default", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []},
-            {"id": 2, "name": "vendor-new", "allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []}
+            {"id": 1, "name": "Default", "inherited":false,"allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []},
+            {"id": 2, "name": "vendor-new", "inherited":false,"allows_public_repositories": true, "restricted_to_workflows": false, "selected_workflows": []}
         ]})).await;
         let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions": "write", "can_approve_pull_request_reviews": true})).await;
         let config = Config::from_yaml_str(&actions("  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: [r]}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\n"), "test").expect("config");
@@ -3031,8 +3049,8 @@ mod tests {
     #[tokio::test]
     async fn enveloped_pagination_checks_every_page_and_unknown_groups_are_security_drift() {
         let mut server = Server::new_async().await;
-        let _page1 = server.mock("GET", GROUPS).with_header("link", &format!("<{}/orgs/o/actions/runner-groups?per_page=100&page=2>; rel=\"next\"", server.url())).with_body(json!({"total_count":2,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]}).to_string()).create_async().await;
-        let _page2 = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100&page=2", json!({"total_count":2,"runner_groups":[{"id":2,"name":"unmanaged","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let _page1 = server.mock("GET", GROUPS).with_header("link", &format!("<{}/orgs/o/actions/runner-groups?per_page=100&page=2>; rel=\"next\"", server.url())).with_body(json!({"total_count":2,"runner_groups":[{"id":1,"name":"Default","inherited":false,"allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]}).to_string()).create_async().await;
+        let _page2 = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100&page=2", json!({"total_count":2,"runner_groups":[{"id":2,"name":"unmanaged","inherited":false,"allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
         let config = file("org: o\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n");
         assert!(client(&server)
             .diff_security(config.path().to_str().expect("path"))
@@ -3067,7 +3085,7 @@ mod tests {
             json!({"approval_policy": "all_external_contributors"}),
         )
         .await;
-        let _groups = get(&mut server, GROUPS, json!({"total_count": 1, "runner_groups": [{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let _groups = get(&mut server, GROUPS, json!({"total_count": 1, "runner_groups": [{"id":1,"name":"Default","inherited":false,"allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
         let _org = get(
             &mut server,
             WORKFLOW,
@@ -3149,7 +3167,7 @@ mod tests {
         )
         .await;
         let _runners = get(&mut server, RUNNERS, json!({"enabled_repositories":"all"})).await;
-        let _groups = get(&mut server, GROUPS, json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
+        let _groups = get(&mut server, GROUPS, json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","inherited":false,"allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]})).await;
         let text = "org: o\nactions:\n  default_workflow_permissions: read\n  can_approve_pull_request_reviews: false\n  approval_policy: all_external_contributors\n  self_hosted_runners: {enabled_repositories: selected, selected_repositories: []}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n";
         let config = file(text);
         let path = config.path().to_str().expect("path");
@@ -3239,7 +3257,7 @@ mod partial_repo_tests {
     async fn unreadable_org_defaults_prevent_all_policy_writes() {
         let mut server = mockito::Server::new_async().await;
         let _groups = server.mock("GET", "/orgs/o/actions/runner-groups?per_page=100")
-            .with_body(r#"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]}"#).create_async().await;
+            .with_body(r#"{"total_count":1,"runner_groups":[{"id":1,"name":"Default","inherited":false,"allows_public_repositories":true,"restricted_to_workflows":false,"selected_workflows":[]}]}"#).create_async().await;
         let _denied = server
             .mock("GET", "/orgs/o/actions/permissions/workflow")
             .with_status(403)
@@ -6983,7 +7001,7 @@ mod review_regressions {
             &mut server,
             "/orgs/o/actions/runner-groups?per_page=100",
             json!({"total_count":2,"runner_groups":[
-                {"id":1,"name":"Default","allows_public_repositories":false},
+                {"id":1,"name":"Default","inherited":false,"allows_public_repositories":false},
                 {"id":2,"name":"Default","allows_public_repositories":true,"inherited":true}
             ]}),
         )
@@ -9751,6 +9769,273 @@ mod review_regressions {
     }
 
     #[tokio::test]
+    async fn runner_group_scope_uses_inheritance_not_mutability_for_ownership() {
+        for workflows in [
+            vec!["o/r/.github/workflows/ci.yml@refs/heads/main"],
+            vec!["O/r/.github/workflows/CI.yaml@refs/heads/Main"],
+            vec!["other/r/.github/workflows/ci.yml@refs/heads/main"],
+            vec!["o-other/r/.github/workflows/ci.yml@refs/heads/main"],
+            vec![
+                "o/r/.github/workflows/ci.yml@main",
+                "other/r/.github/workflows/ci.yml@main",
+            ],
+        ] {
+            let same_owner = workflows.iter().all(|selector| {
+                selector
+                    .split('/')
+                    .next()
+                    .expect("owner")
+                    .eq_ignore_ascii_case("o")
+            });
+            for inherited in [false, true] {
+                for read_only in [false, true] {
+                    for matching in [false, true] {
+                        for operation in ["plan", "security", "dry-run", "apply"] {
+                            let allowed =
+                                (inherited || same_owner) && (matching || !inherited && !read_only);
+                            let mut server = mockito::Server::new_async().await;
+                            let selected = if matching {
+                                json!(workflows)
+                            } else {
+                                json!([])
+                            };
+                            let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":matching,"selected_workflows":selected,"inherited":inherited,"workflow_restrictions_read_only":read_only}]})).await;
+                            let _workflow = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                            let put = server
+                                .mock("PUT", mockito::Matcher::Any)
+                                .with_status(204)
+                                .expect(usize::from(allowed && operation == "apply"))
+                                .create_async()
+                                .await;
+                            let patch = server.mock("PATCH", "/orgs/o/actions/runner-groups/1")
+                                .match_body(mockito::Matcher::Json(json!({"name":"Default","allows_public_repositories":false,"restricted_to_workflows":true,"selected_workflows":workflows})))
+                                .with_status(204).expect(usize::from(allowed && !matching && operation == "apply")).create_async().await;
+                            let post = server
+                                .mock("POST", mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await;
+                            let selectors = serde_json::to_string(&workflows).expect("selectors");
+                            let yaml = format!("org: o\nactions: {{default_workflow_permissions: write, can_approve_pull_request_reviews: false}}\nrunner_groups:\n- {{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: {selectors}}}\n");
+                            let saved = file(&yaml);
+                            let path = saved.path().to_str().expect("path");
+                            let mut client = client(&server);
+                            let result = match operation {
+                                "plan" => client
+                                    .plan_actions_policy(
+                                        &Config::from_yaml_str(&yaml, "group ownership")
+                                            .expect("config"),
+                                    )
+                                    .await
+                                    .map(|_| true),
+                                "security" => client.diff_security(path).await,
+                                "dry-run" => client.sync(path, true).await.map(|_| true),
+                                _ => client.sync(path, false).await.map(|_| true),
+                            };
+                            if allowed {
+                                result.unwrap_or_else(|e| panic!("{workflows:?}/{inherited}/{read_only}/{matching}/{operation}: {e}"));
+                            } else {
+                                let error = result.expect_err(
+                                    "unsupported scope or protected changes must fail preflight",
+                                );
+                                assert!(
+                                    error.to_string().contains(if !inherited && !same_owner {
+                                        "organization-owned"
+                                    } else {
+                                        "read-only"
+                                    }),
+                                    "{error}"
+                                );
+                            }
+                            put.assert_async().await;
+                            patch.assert_async().await;
+                            post.assert_async().await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_group_scope_allows_repair_and_preserves_unmanaged_enterprise_groups() {
+        for restricted in [false, true] {
+            for operation in ["plan", "security", "dry-run", "apply"] {
+                let mut server = mockito::Server::new_async().await;
+                let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":2,"runner_groups":[
+                    {"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":true,"selected_workflows":["other/r/.github/workflows/ci.yml@main"],"inherited":false},
+                    {"id":2,"name":"enterprise","allows_public_repositories":false,"restricted_to_workflows":true,"selected_workflows":["other/r/.github/workflows/ci.yml@main"],"inherited":true,"workflow_restrictions_read_only":true}
+                ]})).await;
+                let workflows = if restricted {
+                    vec!["O/r/.github/workflows/CI.yml@refs/heads/Main"]
+                } else {
+                    vec![]
+                };
+                let patch = server.mock("PATCH", "/orgs/o/actions/runner-groups/1")
+                    .match_body(mockito::Matcher::Json(json!({"name":"Default","allows_public_repositories":false,"restricted_to_workflows":restricted,"selected_workflows":workflows})))
+                    .with_status(204).expect(usize::from(operation == "apply")).create_async().await;
+                let untouched = server
+                    .mock("PATCH", "/orgs/o/actions/runner-groups/2")
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let selectors = serde_json::to_string(&workflows).expect("selectors");
+                let yaml = format!("org: o\nrunner_groups:\n- {{name: Default, allows_public_repositories: false, restricted_to_workflows: {restricted}, selected_workflows: {selectors}}}\n");
+                let saved = file(&yaml);
+                let path = saved.path().to_str().expect("path");
+                let mut client = client(&server);
+                match operation {
+                    "plan" => client.plan_actions_policy(&Config::from_yaml_str(&yaml, "repair").expect("config")).await.map(|plan| {assert_eq!(plan.0.len(),1);assert_eq!(plan.1.len(),1);true}),
+                    "security" => client.diff_security(path).await,
+                    "dry-run" => client.sync(path, true).await.map(|_| true),
+                    _ => client.sync(path, false).await.map(|_| true),
+                }.expect("valid repair must not validate obsolete or unmanaged selectors as desired intent");
+                patch.assert_async().await;
+                untouched.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_group_scope_ordinary_diff_and_export_keep_ownership_unresolved() {
+        for inherited in [false, true] {
+            for read_only in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let groups = server.mock("GET", "/orgs/o/actions/runner-groups?per_page=100")
+                    .with_body(json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":true,"selected_workflows":["other/r/.github/workflows/ci.yml@main"],"inherited":inherited,"workflow_restrictions_read_only":read_only}]}).to_string()).expect(3).create_async().await;
+                let _workflow = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                let _teams = get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await;
+                let _repos = get(&mut server, "/orgs/o/repos?per_page=100", json!([])).await;
+                let _members = get(&mut server, "/orgs/o/members?per_page=100", json!([])).await;
+                let put = server
+                    .mock("PUT", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let patch = server
+                    .mock("PATCH", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let post = server
+                    .mock("POST", mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await;
+                let saved = file("org: o\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: ['other/r/.github/workflows/ci.yml@main']}\n");
+                let path = saved.path().to_str().expect("path");
+                let declared = Config::from_file_with_defaults(path, None)
+                    .expect("enterprise intent remains representable");
+                let client = client(&server);
+                assert_eq!(
+                    client.diff(path).await.expect("ordinary live comparison"),
+                    !inherited,
+                    "owned foreign scope is unresolved even when held values match"
+                );
+                client
+                    .generate_config_and_write(path, false)
+                    .await
+                    .expect("actual export retains intent");
+                let exported = Config::from_file_with_defaults(path, None).expect("reload");
+                assert_eq!(exported.runner_groups, declared.runner_groups);
+                let result = client.diff_security(path).await;
+                if inherited {
+                    assert!(!result.expect("verified enterprise no-op"));
+                } else {
+                    assert!(result
+                        .expect_err("export cannot bless unsupported ownership")
+                        .to_string()
+                        .contains("organization-owned"));
+                }
+                groups.assert_async().await;
+                put.assert_async().await;
+                patch.assert_async().await;
+                post.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_group_scope_requires_inheritance_evidence_and_preserves_unread_export() {
+        for value in [
+            None,
+            Some(json!(null)),
+            Some(json!("false")),
+            Some(json!(0)),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let mut group = json!({"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":[]});
+            if let Some(value) = value {
+                group["inherited"] = value;
+            }
+            let groups = server
+                .mock("GET", "/orgs/o/actions/runner-groups?per_page=100")
+                .with_body(json!({"total_count":1,"runner_groups":[group]}).to_string())
+                .expect(7)
+                .create_async()
+                .await;
+            let _workflow = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+            let _teams = get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await;
+            let _repos = get(&mut server, "/orgs/o/repos?per_page=100", json!([])).await;
+            let _members = get(&mut server, "/orgs/o/members?per_page=100", json!([])).await;
+            let put = server
+                .mock("PUT", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let patch = server
+                .mock("PATCH", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let post = server
+                .mock("POST", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let yaml = "org: o\nactions: {default_workflow_permissions: write, can_approve_pull_request_reviews: false}\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n";
+            let saved = file(yaml);
+            let path = saved.path().to_str().expect("path");
+            let declared = Config::from_yaml_str(yaml, "inheritance evidence").expect("config");
+            let mut client = client(&server);
+            for operation in ["plan", "security", "dry-run", "apply"] {
+                let result = match operation {
+                    "plan" => client.plan_actions_policy(&declared).await.map(|_| true),
+                    "security" => client.diff_security(path).await,
+                    "dry-run" => client.sync(path, true).await.map(|_| true),
+                    _ => client.sync(path, false).await.map(|_| true),
+                };
+                assert!(result
+                    .expect_err("missing/malformed inheritance is unknown ownership")
+                    .to_string()
+                    .contains("Invalid runner_groups"));
+            }
+            let mut remote = declared.clone();
+            let mut unread = Vec::new();
+            client
+                .populate_actions_policy(&mut remote, Some(&declared), &mut unread, None)
+                .await
+                .expect("unresolved read preserves intent");
+            assert_eq!(remote.runner_groups, declared.runner_groups);
+            assert_eq!(unread, vec!["runner groups"]);
+            client
+                .generate_config_and_write(path, false)
+                .await
+                .expect("actual export preserves declarations");
+            let exported = Config::from_file_with_defaults(path, None).expect("reload");
+            assert_eq!(exported.runner_groups, declared.runner_groups);
+            assert!(
+                client.diff_security(path).await.is_err(),
+                "export cannot bless missing ownership evidence"
+            );
+            groups.assert_async().await;
+            put.assert_async().await;
+            patch.assert_async().await;
+            post.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
     async fn review_entrypoints_known_publication_404_refuses_before_any_write() {
         for alias in [false, true] {
             for target in ["public", "internal"] {
@@ -11469,7 +11754,7 @@ mod review_regressions {
             (json!({"selected_workflows":"not-an-array"}), false),
         ] {
             let mut server = mockito::Server::new_async().await;
-            let mut group = json!({"id":1,"name":"Default","allows_public_repositories":false});
+            let mut group = json!({"id":1,"name":"Default","inherited":false,"allows_public_repositories":false});
             group
                 .as_object_mut()
                 .expect("group")
@@ -11501,7 +11786,7 @@ mod review_regressions {
             assert_eq!(unread.is_empty(), valid);
         }
         let mut server = mockito::Server::new_async().await;
-        let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"unlisted","allows_public_repositories":false}]})).await;
+        let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"unlisted","inherited":false,"allows_public_repositories":false}]})).await;
         let config = file("org: o\nrunner_groups: []\n");
         assert!(client(&server)
             .diff_security(config.path().to_str().expect("path"))
@@ -11512,7 +11797,7 @@ mod review_regressions {
     #[tokio::test]
     async fn inactive_runner_workflow_selections_do_not_cause_permanent_drift() {
         let mut server = mockito::Server::new_async().await;
-        let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":["o/r/.github/workflows/old.yml@main"]}]})).await;
+        let _groups = get(&mut server, "/orgs/o/actions/runner-groups?per_page=100", json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","inherited":false,"allows_public_repositories":false,"restricted_to_workflows":false,"selected_workflows":["o/r/.github/workflows/old.yml@main"]}]})).await;
         let config = file("org: o\nrunner_groups:\n- {name: Default, allows_public_repositories: false, restricted_to_workflows: false, selected_workflows: []}\n");
         assert!(!client(&server)
             .diff_security(config.path().to_str().expect("path"))
