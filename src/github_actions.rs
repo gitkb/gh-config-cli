@@ -2007,6 +2007,11 @@ impl GitHubClient {
                             != Some(crate::config::WorkflowPermissions::Write)
                         || desired.can_approve_pull_request_reviews == Some(true)
                             && held.can_approve_pull_request_reviews != Some(true);
+                    // Transfers complete asynchronously and invalidate the source-owner
+                    // evidence used by a workflow PUT deferred until after settings.
+                    if increases_permissions && repo.settings.contains_key("new_owner") {
+                        return Err(AppError::Config(format!("Repo {}: transfer and workflow-token permission increases require separate syncs against freshly verified owners", repo.name)));
+                    }
                     consistent_visibility(
                         &repo.name,
                         Some(live.private),
@@ -12163,6 +12168,148 @@ mod credential_log_tests {
                 );
                 for mock in mocks {
                     mock.assert_async().await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod transfer_workflow_tests {
+    use super::*;
+
+    fn client(server: &mockito::ServerGuard) -> GitHubClient {
+        GitHubClient {
+            client: GitHubHttp::new("synthetic-transfer-auth"),
+            org: "o".into(),
+            api_url: server.url(),
+        }
+    }
+
+    #[tokio::test]
+    async fn transfers_refuse_workflow_increases_before_any_write() {
+        for legacy in [false, true] {
+            for alias in [false, true] {
+                for (held, wanted) in [
+                    (json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), "default_workflow_permissions: write"),
+                    (json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), "can_approve_pull_request_reviews: true"),
+                    (json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}), "default_workflow_permissions: write, can_approve_pull_request_reviews: false"),
+                    (json!({}), "can_approve_pull_request_reviews: true"),
+                ] {
+                    for operation in ["plan", "security", "dry-run", "apply"] {
+                        let mut server = mockito::Server::new_async().await;
+                        let name = if alias { "old" } else { "r" };
+                        let inventory = server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!([{"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}]).to_string()).expect(1).create_async().await;
+                        let org = server.mock("GET", "/orgs/o/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect(1).create_async().await;
+                        let workflow = server.mock("GET", format!("/repos/o/{name}/actions/permissions/workflow").as_str()).with_body(held.to_string()).expect(1).create_async().await;
+                        let mut reads = vec![inventory, org, workflow];
+                        for path in ["/repos/o/old", "/repos/o/r"] {
+                            reads.push(server.mock("GET", path).with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}).to_string()).expect(usize::from(alias)).create_async().await);
+                        }
+                        let mut forbidden = Vec::new();
+                        for method in ["GET", "PUT", "PATCH", "POST", "DELETE"] {
+                            forbidden.push(server.mock(method,mockito::Matcher::Any).expect(0).create_async().await);
+                        }
+                        let settings = if legacy { format!("new_owner: other, {wanted}") } else { "new_owner: other".into() };
+                        let actions = if legacy { String::new() } else { format!("  actions: {{{wanted}}}\n") };
+                        // archived:false forces canonical alias verification without changing archive state.
+                        let text = format!("org: o\nteams: [{{name: t, members: []}}]\nrepos:\n- name: {name}\n  settings: {{{settings}, archived: false}}\n{actions}");
+                        let config = Config::from_yaml_str(&text,"transfer regression").expect("supported canonical/legacy declaration");
+                        let file = tempfile::NamedTempFile::new().expect("file");
+                        std::fs::write(file.path(),text).expect("write");
+                        let mut api = client(&server);
+                        let error = match operation {
+                            "plan" => api.plan_actions_policy(&config).await.expect_err("transfer must be refused").to_string(),
+                            "security" => api.diff_security(file.path().to_str().expect("path")).await.expect_err("transfer must be refused").to_string(),
+                            _ => api.sync(file.path().to_str().expect("path"),operation=="dry-run").await.expect_err("transfer must be refused").to_string(),
+                        };
+                        if held.as_object().is_some_and(|fields| fields.is_empty()) { assert!(error.contains("invalid live default_workflow_permissions"), "{error}"); } else { assert!(error.contains("transfer") && error.contains("separate"), "{operation}/{legacy}/{alias}: {error}"); }
+                        for mock in reads.into_iter().chain(forbidden) { mock.assert_async().await; }
+                    }
+                }
+            }
+        }
+    }
+    #[tokio::test]
+    async fn transfers_preserve_source_noops_and_reduction_order() {
+        use std::sync::{Arc, Mutex};
+        for legacy in [false, true] {
+            for mode in ["noop", "reduce", "empty", "omitted"] {
+                for dry_run in [false, true] {
+                    let mut server = mockito::Server::new_async().await;
+                    let managed = matches!(mode, "noop" | "reduce");
+                    let mut mocks = Vec::new();
+                    mocks.push(server.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!([{"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}]).to_string()).expect(usize::from(managed)).create_async().await);
+                    mocks.push(server.mock("GET", "/orgs/o/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect(usize::from(mode=="noop")).create_async().await);
+                    mocks.push(server.mock("GET", "/repos/o/r/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect(usize::from(managed)).create_async().await);
+                    mocks.push(server.mock("GET", "/repos/o/r").with_body(json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false}).to_string()).expect(1).create_async().await);
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let recorded = Arc::clone(&events);
+                    mocks.push(server.mock("PUT", "/repos/o/r/actions/permissions/workflow").match_body(mockito::Matcher::Json(json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}))).with_status(204).with_body_from_request(move |_| { recorded.lock().expect("events").push("workflow"); Vec::new() }).expect(usize::from(!dry_run && mode=="reduce")).create_async().await);
+                    let recorded = Arc::clone(&events);
+                    mocks.push(
+                        server
+                            .mock("POST", "/repos/o/r/transfer")
+                            .match_body(mockito::Matcher::Json(json!({"new_owner":"other"})))
+                            .with_status(202)
+                            .with_body("{}")
+                            .with_body_from_request(move |_| {
+                                recorded.lock().expect("events").push("transfer");
+                                b"{}".to_vec()
+                            })
+                            .expect(usize::from(!dry_run))
+                            .create_async()
+                            .await,
+                    );
+                    for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+                        mocks.push(
+                            server
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let wanted = if mode == "reduce" {
+                        "default_workflow_permissions: read, can_approve_pull_request_reviews: false"
+                    } else {
+                        "default_workflow_permissions: write, can_approve_pull_request_reviews: true"
+                    };
+                    let settings = if legacy && managed {
+                        format!("new_owner: other, {wanted}")
+                    } else {
+                        "new_owner: other".into()
+                    };
+                    let actions = if !legacy && managed {
+                        format!("  actions: {{{wanted}}}\n")
+                    } else if mode == "empty" {
+                        "  actions: {}\n".into()
+                    } else {
+                        String::new()
+                    };
+                    let text =
+                        format!("org: o\nrepos:\n- name: r\n  settings: {{{settings}}}\n{actions}");
+                    let file = tempfile::NamedTempFile::new().expect("file");
+                    std::fs::write(file.path(), text).expect("write");
+                    client(&server)
+                        .sync(file.path().to_str().expect("path"), dry_run)
+                        .await
+                        .expect("source no-op/reduction supported");
+                    let expected = if dry_run {
+                        vec![]
+                    } else if mode == "reduce" {
+                        vec!["workflow", "transfer"]
+                    } else {
+                        vec!["transfer"]
+                    };
+                    assert_eq!(
+                        *events.lock().expect("events"),
+                        expected,
+                        "{mode}/{legacy}/{dry_run}"
+                    );
+                    for mock in mocks {
+                        mock.assert_async().await;
+                    }
                 }
             }
         }

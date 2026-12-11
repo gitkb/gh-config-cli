@@ -949,15 +949,19 @@ impl GitHubClient {
         for (full_url, (method, body_map)) in pending_updates {
              if body_map.is_empty() { continue; } // Skip if no changes ended up for this group
 
+             // Request values stay intact; only diagnostic copies use display redaction.
+             let display_body = body_map.iter().map(|(key, value)| {
+                 Ok((key.clone(), setting_for_display(key, &serde_yaml::to_value(value)?)))
+             }).collect::<AppResult<std::collections::BTreeMap<_, _>>>()?;
              let body = serde_json::Value::Object(body_map);
 
              if dry_run {
                  info!(
                      "[Dry Run] Would {} {} with body: {:?}",
-                     method, full_url, body // Log the full URL
+                     method, full_url, display_body // Values are display-only.
                  );
              } else {
-                 debug!("{} {} with body: {:?}", method, full_url, body); // Log the full URL
+                 debug!("{} {} with body: {:?}", method, full_url, display_body); // Log the full URL
                  match method.as_str() { // Use the stored method string
                      "PATCH" => self.send_patch(&full_url, body).await?, // Pass the FULL URL
                      "PUT" => self.send_put(&full_url, Some(body)).await?, // Pass the FULL URL
@@ -1345,7 +1349,7 @@ impl GitHubClient {
          })?;
          if dry_run {
              let preview = serde_yaml::to_string(&config_for_display(&validated))?;
-             println!("Dry run: Would write the following config to {} (webhook URLs redacted to hosts):\n{}", config_path, preview);
+             println!("Dry run: Would write the following config to {} (webhook URLs and unclassified setting values redacted):\n{}", config_path, preview);
          } else {
              println!("Writing generated config to {}", config_path);
              let mut file = File::create(config_path).map_err(AppError::Io)?;
@@ -1891,6 +1895,7 @@ impl GitHubClient {
         // Compare complete intent; display-only redaction must never hide drift.
         let has_diffs = github_yaml != local_yaml;
         let webhook_url_changes = webhook_url_change_descriptions(&diff_github_config, &diff_local_config);
+        let setting_changes = redacted_setting_change_descriptions(&diff_github_config, &diff_local_config);
         let github_display = serde_yaml::to_string(&config_for_display(&diff_github_config))?;
         let local_display = serde_yaml::to_string(&config_for_display(&diff_local_config))?;
         let diff = TextDiff::from_lines(&github_display, &local_display);
@@ -1927,6 +1932,7 @@ impl GitHubClient {
             print!("{}", output_buffer);
         }
         for change in webhook_url_changes { println!("{change}"); }
+        for change in setting_changes { println!("{change}"); }
         if !label_drift.is_empty() {
             println!("Labels sync would write:");
             for change in &label_drift {
@@ -1960,11 +1966,109 @@ fn config_for_display(config: &Config) -> Config {
         webhook.url = redacted_webhook_url(&webhook.url);
     }
     for repo in &mut display.repos {
+        for (key, value) in &mut repo.settings {
+            *value = setting_for_display(key, value);
+        }
         if let Some(webhook) = repo.webhook.as_mut() {
             webhook.url = redacted_webhook_url(&webhook.url);
         }
     }
     display
+}
+
+/// The extensible API mapping has no sensitivity metadata. Only audited policy
+/// shapes are printable; new mappings and arbitrary nested values default to redaction.
+fn setting_is_displayable(key: &str, value: &serde_yaml::Value) -> bool {
+    use serde_yaml::Value;
+    match (key, value) {
+        (
+            "allow_auto_merge"
+            | "allow_forking"
+            | "allow_merge_commit"
+            | "allow_rebase_merge"
+            | "allow_squash_merge"
+            | "allow_update_branch"
+            | "archived"
+            | "delete_branch_on_merge"
+            | "has_issues"
+            | "has_projects"
+            | "has_wiki"
+            | "is_template"
+            | "private"
+            | "use_squash_pr_title_as_default"
+            | "web_commit_signoff_required"
+            | "enabled"
+            | "github_owned_allowed"
+            | "verified_allowed"
+            | "can_approve_pull_request_reviews",
+            Value::Bool(_),
+        ) => true,
+        ("visibility", Value::String(value)) => {
+            matches!(value.as_str(), "public" | "private" | "internal")
+        }
+        ("allowed_actions", Value::String(value)) => {
+            matches!(value.as_str(), "all" | "local_only" | "selected")
+        }
+        ("access_level", Value::String(value)) => matches!(
+            value.as_str(),
+            "none" | "user" | "organization" | "enterprise"
+        ),
+        ("default_workflow_permissions", Value::String(value)) => {
+            matches!(value.as_str(), "read" | "write")
+        }
+        _ => false,
+    }
+}
+
+fn setting_for_display(key: &str, value: &serde_yaml::Value) -> serde_yaml::Value {
+    if setting_is_displayable(key, value) {
+        value.clone()
+    } else {
+        serde_yaml::Value::String("<redacted setting value>".into())
+    }
+}
+
+/// Retain explicit drift for hidden values without printing opaque nested keys.
+fn redacted_setting_change_descriptions(live: &Config, desired: &Config) -> Vec<String> {
+    let mut changes = Vec::new();
+    let names: std::collections::BTreeSet<_> = live
+        .repos
+        .iter()
+        .chain(&desired.repos)
+        .map(|repo| repo.name.as_str())
+        .collect();
+    for name in names {
+        let old = live
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .map(|repo| &repo.settings);
+        let new = desired
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .map(|repo| &repo.settings);
+        let keys: std::collections::BTreeSet<_> = old
+            .into_iter()
+            .chain(new)
+            .flat_map(|settings| settings.keys())
+            .collect();
+        for key in keys {
+            let old = old.and_then(|settings| settings.get(key));
+            let new = new.and_then(|settings| settings.get(key));
+            if old != new
+                && old
+                    .into_iter()
+                    .chain(new)
+                    .any(|value| !setting_is_displayable(key, value))
+            {
+                changes.push(format!(
+                    "Redacted setting differs for repository {name}: {key}"
+                ));
+            }
+        }
+    }
+    changes
 }
 
 /// Name URL changes even when their display markers are identical on the same host.
@@ -3582,6 +3686,20 @@ mod webhook_preview_tests {
         format!("https://synthetic-user:{PASSWORD}@discord.com/api/webhooks/7/{TOKEN}?signature={QUERY}#{FRAGMENT}")
     }
 
+    fn credential_settings() -> RepoSettings {
+        serde_yaml::from_value(
+            serde_yaml::to_value(json!({
+                "vcs_password": PASSWORD,
+                "oidc_token": TOKEN,
+                "artifact_url": hook_url(),
+                "client_payload": {(TOKEN): [{"credential": QUERY}, [FRAGMENT]]},
+                "allow_merge_commit": true
+            }))
+            .expect("settings value"),
+        )
+        .expect("settings")
+    }
+
     async fn child(api: String, scenario: &str) {
         env_logger::try_init().expect("isolated logger");
         let client = GitHubClient {
@@ -3606,6 +3724,21 @@ mod webhook_preview_tests {
                 format!("org: o\ndefault_webhook: {webhook}\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  use_default_webhook: true\n")
             } else {
                 format!("org: o\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  webhook: {webhook}\n")
+            };
+            let yaml = if scenario == "export_credentials" {
+                {
+                    let mut settings = credential_settings();
+                    settings.insert(
+                        "patterns_allowed".into(),
+                        serde_yaml::to_value(vec![hook_url()]).expect("opaque patterns"),
+                    );
+                    format!(
+                        "{yaml}  settings: {}\n",
+                        serde_json::to_string(&settings).expect("settings JSON")
+                    )
+                }
+            } else {
+                yaml
             };
             let file = tempfile::NamedTempFile::new().expect("config file");
             std::fs::write(file.path(), &yaml).expect("write config");
@@ -3635,6 +3768,21 @@ mod webhook_preview_tests {
                 repo.actions, declared.repos[0].actions,
                 "policy remains intact"
             );
+            if scenario == "export_credentials" {
+                for (key, value) in credential_settings() {
+                    assert_eq!(
+                        repo.settings.get(&key),
+                        Some(&value),
+                        "file keeps original setting {key}"
+                    );
+                }
+            }
+            if scenario == "export_credentials" {
+                assert_eq!(
+                    repo.settings["patterns_allowed"],
+                    serde_yaml::to_value(vec![hook_url()]).expect("full pattern values")
+                );
+            }
             if scenario == "export_default" {
                 assert_eq!(exported.default_webhook.as_ref().expect("default").url, url);
                 assert!(repo.use_default_webhook);
@@ -3653,6 +3801,21 @@ mod webhook_preview_tests {
                     "file keeps exact capability URL bytes"
                 );
             }
+        } else if scenario.starts_with("settings_") {
+            let repo = Repo {
+                name: "r".into(),
+                settings: credential_settings(),
+                ..serde_yaml::from_str("name: r").expect("repo")
+            };
+            client
+                .update_repo_settings(
+                    &repo,
+                    &RepoSettings::new(),
+                    |_| true,
+                    scenario == "settings_preview",
+                )
+                .await
+                .expect("settings update");
         } else {
             let snapshot = client
                 .generate_unfiltered_config_from_org(None)
@@ -3667,6 +3830,9 @@ mod webhook_preview_tests {
                 desired.default_webhook.is_some(),
                 "live hook must be imported"
             );
+            if scenario == "diff_credentials" {
+                desired.repos[0].settings.extend(credential_settings());
+            }
             let mut url = hook_url();
             if scenario == "diff_url" {
                 url.push_str("_changed");
@@ -3720,6 +3886,108 @@ mod webhook_preview_tests {
             .await
     }
 
+    #[test]
+    fn extensible_settings_hide_opaque_values_and_preserve_hidden_drift() {
+        let marker = serde_yaml::Value::String("<redacted setting value>".into());
+        let opaque =
+            serde_yaml::to_value(json!({TOKEN: [{"credential": PASSWORD}, [QUERY, FRAGMENT]]}))
+                .expect("opaque");
+        for key in crate::api_mapping::repo_settings()
+            .keys()
+            .chain(std::iter::once(&"future_mapping"))
+        {
+            assert_eq!(
+                setting_for_display(key, &opaque),
+                marker,
+                "opaque values under {key}"
+            );
+            for value in [
+                serde_yaml::Value::String(TOKEN.into()),
+                serde_yaml::Value::Sequence(vec![opaque.clone()]),
+            ] {
+                assert_eq!(
+                    setting_for_display(key, &value),
+                    marker,
+                    "unexpected shapes under {key}"
+                );
+            }
+        }
+        for (key, text) in [
+            ("allow_merge_commit", "true"),
+            ("archived", "false"),
+            ("enabled", "true"),
+            ("allowed_actions", "selected"),
+            ("access_level", "enterprise"),
+            ("visibility", "private"),
+        ] {
+            let value = serde_yaml::from_str(text).expect("safe policy value");
+            assert_eq!(setting_for_display(key, &value), value, "safe policy {key}");
+        }
+        for text in [
+            format!("[{TOKEN}]"),
+            format!("[{}]", hook_url()),
+            format!("[!{TOKEN} true]"),
+            "[actions/checkout@v4]".into(),
+        ] {
+            let value = serde_yaml::from_str(&text).expect("opaque pattern values");
+            assert_eq!(setting_for_display("patterns_allowed", &value), marker);
+        }
+        let tagged = serde_yaml::from_str(&format!("!{TOKEN} true")).expect("tagged scalar");
+        assert_eq!(
+            setting_for_display("allow_merge_commit", &tagged),
+            marker,
+            "tags are opaque too"
+        );
+        let base =
+            Config::from_yaml_str("org: o\nrepos: [{name: r}]\n", "display test").expect("base");
+        for operation in ["change", "add", "remove", "same"] {
+            let mut live = base.clone();
+            let mut desired = base.clone();
+            if operation != "add" {
+                live.repos[0]
+                    .settings
+                    .insert("client_payload".into(), opaque.clone());
+            }
+            if operation != "remove" {
+                desired.repos[0].settings.insert(
+                    "client_payload".into(),
+                    if operation == "change" {
+                        serde_yaml::to_value(json!({TOKEN: [PASSWORD, FRAGMENT]})).expect("changed")
+                    } else {
+                        opaque.clone()
+                    },
+                );
+            }
+            let full_diff = serde_yaml::to_string(&live).expect("live")
+                != serde_yaml::to_string(&desired).expect("desired");
+            assert_eq!(full_diff, operation != "same");
+            let notices = redacted_setting_change_descriptions(&live, &desired);
+            assert_eq!(notices.is_empty(), operation == "same");
+            if operation != "same" {
+                assert_eq!(
+                    notices,
+                    ["Redacted setting differs for repository r: client_payload"]
+                );
+            }
+            let display = format!(
+                "{}{}{}",
+                serde_yaml::to_string(&config_for_display(&live)).expect("display live"),
+                serde_yaml::to_string(&config_for_display(&desired)).expect("display desired"),
+                notices.join("\n")
+            );
+            for canary in [TOKEN, PASSWORD, QUERY, FRAGMENT] {
+                assert!(!display.contains(canary));
+            }
+            if operation == "change" {
+                assert_eq!(
+                    serde_yaml::to_string(&config_for_display(&live)).expect("display"),
+                    serde_yaml::to_string(&config_for_display(&desired)).expect("display"),
+                    "same marker must not hide original drift"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn previews_redact_webhook_capabilities_without_changing_export_or_drift() {
         if let Ok(api) = std::env::var(CHILD_API) {
@@ -3728,6 +3996,10 @@ mod webhook_preview_tests {
         }
         for level in [None, Some("debug"), Some("trace")] {
             for scenario in [
+                "export_credentials",
+                "diff_credentials",
+                "settings_preview",
+                "settings_apply",
                 "export_retained",
                 "export_default",
                 "export_existing",
@@ -3743,10 +4015,23 @@ mod webhook_preview_tests {
             ] {
                 let mut server = mockito::Server::new_async().await;
                 let mut mocks = Vec::new();
+                let reads = if scenario.starts_with("settings_") {
+                    0
+                } else {
+                    2
+                };
                 let existing = scenario == "export_existing" || scenario.starts_with("diff_");
-                mocks.push(get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), 2).await);
-                mocks.push(get(&mut server, "/orgs/o/teams?per_page=100", json!([]), 2).await);
-                mocks.push(get(&mut server, "/orgs/o/members?per_page=100", json!([]), 2).await);
+                mocks.push(get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), reads).await);
+                mocks.push(get(&mut server, "/orgs/o/teams?per_page=100", json!([]), reads).await);
+                mocks.push(
+                    get(
+                        &mut server,
+                        "/orgs/o/members?per_page=100",
+                        json!([]),
+                        reads,
+                    )
+                    .await,
+                );
                 let repo = json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false});
                 mocks.push(
                     get(
@@ -3757,34 +4042,66 @@ mod webhook_preview_tests {
                         } else {
                             json!([])
                         },
-                        2,
+                        reads,
                     )
                     .await,
                 );
                 if existing {
-                    mocks.push(get(&mut server, "/repos/o/r", repo, 2).await);
-                    mocks.push(get(&mut server, "/repos/o/r/hooks?per_page=100", json!([{"id":9,"url":"https://api.github.com/repos/o/r/hooks/9","name":"web","active":true,"events":["push"],"config":{"url":hook_url(),"content_type":"json"}}]), 2).await);
+                    mocks.push(get(&mut server, "/repos/o/r", repo, reads).await);
+                    mocks.push(get(&mut server, "/repos/o/r/hooks?per_page=100", json!([{"id":9,"url":"https://api.github.com/repos/o/r/hooks/9","name":"web","active":true,"events":["push"],"config":{"url":hook_url(),"content_type":"json"}}]), reads).await);
                     mocks.push(
                         get(
                             &mut server,
                             "/repos/o/r/rulesets?includes_parents=false&per_page=100",
                             json!([]),
-                            2,
+                            reads,
                         )
                         .await,
                     );
                     if scenario == "export_existing" {
-                        mocks.push(get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), 2).await);
+                        mocks.push(get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), reads).await);
                     }
                 } else {
                     mocks.push(
                         server
                             .mock("GET", "/repos/o/retained-r")
                             .with_status(404)
-                            .expect(2)
+                            .expect(reads)
                             .create_async()
                             .await,
                     );
+                }
+                if scenario.starts_with("settings_") {
+                    let settings = credential_settings();
+                    let count = usize::from(scenario == "settings_apply");
+                    for (method, path, body) in [
+                        ("PATCH", "/repos/o/r", json!({"allow_merge_commit":true})),
+                        (
+                            "POST",
+                            "/repos/o/r/dispatches",
+                            json!({"client_payload":serde_json::to_value(&settings["client_payload"]).expect("payload")}),
+                        ),
+                        (
+                            "POST",
+                            "/repos/o/r/pages/deployments",
+                            json!({"artifact_url":hook_url(),"oidc_token":TOKEN}),
+                        ),
+                        (
+                            "PATCH",
+                            "/repos/o/r/import",
+                            json!({"vcs_password":PASSWORD}),
+                        ),
+                    ] {
+                        mocks.push(
+                            server
+                                .mock(method, path)
+                                .match_body(mockito::Matcher::Json(body))
+                                .with_status(204)
+                                .expect(count)
+                                .create_async()
+                                .await,
+                        );
+                    }
                 }
                 for method in ["GET", "POST", "PATCH", "PUT"] {
                     mocks.push(
@@ -3846,6 +4163,20 @@ mod webhook_preview_tests {
                         repo["actions"]["default_workflow_permissions"].as_str(),
                         Some("read")
                     );
+                    if scenario == "export_credentials" {
+                        assert_eq!(repo["settings"]["allow_merge_commit"].as_bool(), Some(true));
+                        for key in [
+                            "vcs_password",
+                            "oidc_token",
+                            "artifact_url",
+                            "client_payload",
+                        ] {
+                            assert_eq!(
+                                repo["settings"][key].as_str(),
+                                Some("<redacted setting value>")
+                            );
+                        }
+                    }
                     assert!(yaml.contains("redacted"));
                     if !matches!(scenario, "export_invalid" | "export_multiline") {
                         assert!(yaml.contains("discord.com"));
@@ -3863,6 +4194,11 @@ mod webhook_preview_tests {
                         "hidden URL changes must be explicit"
                     );
                     assert!(stdout.contains("redacted"));
+                }
+                if scenario == "diff_credentials" {
+                    assert!(
+                        stdout.contains("Redacted setting differs for repository r: vcs_password")
+                    );
                 }
                 for mock in mocks {
                     mock.assert_async().await;
