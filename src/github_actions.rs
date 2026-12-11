@@ -1554,6 +1554,9 @@ impl GitHubClient {
                     status: reqwest::StatusCode::NOT_FOUND,
                     ..
                 }) => {
+                    if requires_existing_security_scope(config, repo, &observed)? {
+                        return Err(missing_security_scope(repo));
+                    }
                     // A 404 can mean absence or inaccessible metadata. It never
                     // proves identity; if creation succeeds, however, any public
                     // phase must already have safe owning-organization admission.
@@ -9745,6 +9748,173 @@ mod review_regressions {
             ]
         );
         post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn review_entrypoints_known_publication_404_refuses_before_any_write() {
+        for alias in [false, true] {
+            for target in ["public", "internal"] {
+                for creation in ["private", "internal", "public"] {
+                    for expands in [false, true] {
+                        for operation in ["plan", "security", "dry-run", "apply"] {
+                            let mut server = mockito::Server::new_async().await;
+                            let declared = if alias { "old" } else { "r" };
+                            let canonical = if alias { "new" } else { "r" };
+                            let state = json!({"id":7,"name":canonical,"full_name":format!("o/{canonical}"),"private":true,"visibility":"private","archived":false});
+                            let _inventory = get(&mut server, "/orgs/o/repos?type=all&per_page=100", json!([state.clone(),{"id":8,"name":"other","private":true,"visibility":"private","archived":false}])).await;
+                            let _alias = if alias {
+                                Some(
+                                    server
+                                        .mock("GET", "/repos/o/old")
+                                        .with_body(state.to_string())
+                                        .expect(1)
+                                        .create_async()
+                                        .await,
+                                )
+                            } else {
+                                None
+                            };
+                            let _canonical = if alias {
+                                Some(
+                                    server
+                                        .mock("GET", "/repos/o/new")
+                                        .with_body(state.to_string())
+                                        .expect(1)
+                                        .create_async()
+                                        .await,
+                                )
+                            } else {
+                                None
+                            };
+                            let missing = server
+                                .mock("GET", format!("/repos/o/{declared}").as_str())
+                                .with_status(404)
+                                .expect(1)
+                                .create_async()
+                                .await;
+                            let _admission = get(
+                                &mut server,
+                                "/orgs/o/actions/permissions/self-hosted-runners",
+                                json!({"enabled_repositories":"none"}),
+                            )
+                            .await;
+                            let _workflow = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                            let put = server
+                                .mock("PUT", mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await;
+                            let post = server
+                                .mock("POST", mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await;
+                            let patch = server
+                                .mock("PATCH", mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await;
+                            let permission = if expands { "write" } else { "read" };
+                            let yaml = format!("org: o\nactions: {{default_workflow_permissions: {permission}, can_approve_pull_request_reviews: false}}\nrepos:\n- name: {declared}\n  visibility: {creation}\n  settings: {{visibility: {target}}}\n- name: other\n");
+                            let saved = file(&yaml);
+                            let path = saved.path().to_str().expect("path");
+                            let mut client = client(&server);
+                            let result = match operation {
+                                "plan" => client
+                                    .plan_actions_policy(
+                                        &Config::from_yaml_str(&yaml, "known publication")
+                                            .expect("config"),
+                                    )
+                                    .await
+                                    .map(|_| true),
+                                "security" => client.diff_security(path).await,
+                                "dry-run" => client.sync(path, true).await.map(|_| true),
+                                _ => client.sync(path, false).await.map(|_| true),
+                            };
+                            let error = result.expect_err(
+                                "an inventory-bound identity cannot become creation intent",
+                            );
+                            assert!(
+                                error.to_string().contains("replacement"),
+                                "{alias}/{target}/{creation}/{expands}/{operation}: {error}"
+                            );
+                            missing.assert_async().await;
+                            put.assert_async().await;
+                            post.assert_async().await;
+                            patch.assert_async().await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_entrypoints_raw_snapshots_share_validation_before_reads() {
+        for yaml in [
+            "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: all}}\n",
+            "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: none, selected_repositories: [r]}}\n",
+            "org: o\nrepos: [{name: r}, {name: R}]\n",
+            "org: o\nrepos: [{name: 'r%2Fother'}]\n",
+            "org: o\nrepos: [{name: r, visibility: unknown}]\n",
+            "org: o\nrepos: [{name: r, settings: {default_workflow_permissions: invalid}}]\n",
+            "org: o\nrepos: [{name: r, actions: {default_workflow_permissions: read}, settings: {default_workflow_permissions: read}}]\n",
+            "org: o\nrunner_groups: [{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: ['o/r/.github/workflows/ci.yml@refs/heads/release*']}]\n",
+        ] {
+            for security in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let get = server.mock("GET", mockito::Matcher::Any).expect(0).create_async().await;
+                let raw: Config = serde_yaml::from_str(yaml).expect("unchecked snapshot");
+                let result = if security { client(&server).diff_security_config(&raw).await }
+                    else { client(&server).diff_config(&raw).await };
+                let error = result.expect_err("snapshot validation precedes GitHub reads");
+                let context = if security { "parsed security configuration" } else { "parsed diff configuration" };
+                assert!(error.to_string().contains(context), "{context}: {error}");
+                get.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_entrypoints_ordinary_snapshot_normalizes_legacy_like_file_loading() {
+        for permission in ["read", "write"] {
+            let mut server = mockito::Server::new_async().await;
+            let fixture = export_fixture(&mut server, "r").await;
+            fixture[0].remove_async().await;
+            fixture[7].remove_async().await;
+            let _org_workflow = get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":false})).await;
+            let workflow = server.mock("GET", "/repos/o/r/actions/permissions/workflow")
+                .with_body(r#"{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}"#)
+                .expect(2).create_async().await;
+            let client = client(&server);
+            let mut raw = client
+                .generate_unfiltered_config_from_org(None)
+                .await
+                .expect("live snapshot")
+                .config;
+            raw.repos[0].actions = None;
+            raw.repos[0].settings.insert(
+                "default_workflow_permissions".into(),
+                serde_yaml::Value::String(permission.into()),
+            );
+            let normalized = Config::from_yaml_str(
+                &serde_yaml::to_string(&raw).expect("yaml"),
+                "file normalization",
+            )
+            .expect("checked config");
+            let expected = client
+                .diff_config(&normalized)
+                .await
+                .expect("checked snapshot");
+            let actual = client.diff_config(&raw).await.expect("raw legacy snapshot");
+            assert_eq!(expected, permission == "write");
+            assert_eq!(actual, expected, "raw and file-loaded intent must match");
+            assert!(
+                raw.repos[0].actions.is_none(),
+                "borrowed input remains unchanged"
+            );
+            workflow.assert_async().await;
+        }
     }
 
     #[tokio::test]

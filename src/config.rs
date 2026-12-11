@@ -474,7 +474,7 @@ impl Config {
                     return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows would be ignored without restricted_to_workflows")));
                 }
                 if group.selected_workflows.iter().any(|w| !valid_workflow_selector(w)) {
-                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows must name repository workflow paths pinned to a ref")));
+                    return Err(crate::error::AppError::Config(format!("{main_path}: runner_groups[{i}]: selected_workflows must name repository workflow paths pinned to a valid Git ref")));
                 }
             }
         }
@@ -563,7 +563,26 @@ fn valid_workflow_selector(selector: &str) -> bool {
         && parts[..2].iter().all(|name| !name.is_empty() && *name != "." && *name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
         && !parts[4].trim().is_empty() && parts[4] != "." && parts[4] != ".."
         && (parts[4].ends_with(".yml") || parts[4].ends_with(".yaml"))
-        && !reference.is_empty() && !reference.chars().any(char::is_whitespace)
+        && valid_workflow_ref(reference)
+}
+
+/// Git ref syntax with one-level branch/tag names allowed; no refspec patterns.
+/// See https://git-scm.com/docs/git-check-ref-format.
+fn valid_workflow_ref(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference != "@"
+        && !reference.ends_with('.')
+        && !reference.contains("..")
+        && !reference.contains("@{")
+        && !reference.chars().any(char::is_whitespace)
+        && !reference.bytes().any(|byte| {
+            byte <= 0x20
+                || byte == 0x7f
+                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && reference
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 /// Recursively merges defaults into main config (main config takes precedence).
@@ -964,6 +983,72 @@ mod policy_conflict_tests {
         }
         for selector in ["o/r/.github/workflows/ci.yml@refs/heads/main", "o/r/.github/workflows/ci.yaml@v1", "o/r/.github/workflows/ci.yml@0123456789abcdef"] {
             assert!(valid_workflow_selector(selector), "{selector}");
+        }
+    }
+
+    #[test]
+    fn review_entrypoints_workflow_refs_follow_git_ref_syntax() {
+        let valid = [
+            "main",
+            "v1",
+            "feature/topic",
+            "refs/heads/main",
+            "refs/tags/v1.2.3",
+            "0123456789abcdef0123456789abcdef01234567",
+            "foo./bar",
+            "x.LOCK",
+            "user@topic",
+            "unicodé/分支",
+            "x]y",
+            "-tag",
+        ];
+        let invalid = [
+            "",
+            "@",
+            "refs/heads/release*",
+            "x..y",
+            "refs//heads/main",
+            "/main",
+            "main/",
+            "x.lock",
+            "x.lock/child",
+            "refs/.hidden/main",
+            "main.",
+            "x@{1}",
+            "HEAD~1",
+            "HEAD^",
+            "x:y",
+            "x?y",
+            "x[y",
+            "x\\y",
+            "with space",
+            "x\0y",
+            "x\u{7f}y",
+            "x\ty",
+            "x\u{a0}y",
+        ];
+        for (values, expected) in [(&valid[..], true), (&invalid[..], false)] {
+            for reference in values {
+                let selector = format!("o/r/.github/workflows/ci.yml@{reference}");
+                assert_eq!(
+                    valid_workflow_selector(&selector),
+                    expected,
+                    "{reference:?}"
+                );
+                let scalar = serde_json::to_string(&selector).expect("scalar");
+                let yaml = format!("org: o\nrunner_groups:\n- {{name: Default, allows_public_repositories: false, restricted_to_workflows: true, selected_workflows: [{scalar}]}}\n");
+                assert_eq!(
+                    Config::from_yaml_str(&yaml, "ref syntax").is_ok(),
+                    expected,
+                    "{reference:?}"
+                );
+            }
+        }
+        for byte in 0..=0x20u8 {
+            assert!(!valid_workflow_selector(&format!(
+                "o/r/.github/workflows/ci.yml@x{}y",
+                char::from(byte)
+            )));
         }
     }
 

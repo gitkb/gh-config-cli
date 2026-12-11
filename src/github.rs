@@ -1770,6 +1770,11 @@ impl GitHubClient {
 
     /// Diff the same parsed snapshot that selected the client's organization.
     pub async fn diff_config(&self, local_config: &Config) -> AppResult<bool> {
+        let validated = Config::from_yaml_str(
+            &serde_yaml::to_string(local_config)?,
+            "parsed diff configuration",
+        )?;
+        let local_config = &validated;
         if !local_config.org.eq_ignore_ascii_case(&self.org) {
             return Err(AppError::Config(format!("Config organization {} does not match client organization {}", local_config.org, self.org)));
         }
