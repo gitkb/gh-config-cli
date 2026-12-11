@@ -525,7 +525,7 @@ impl GitHubClient {
             };
             let text = response.text().await?;
             let page: Vec<T> = serde_json::from_str(&text)
-                .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+                .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
             if !authenticated && page.is_empty() && next.is_some() {
                 return Err(AppError::GitHubApi("Public inventory has an empty page with a next link".into()));
             }
@@ -543,9 +543,8 @@ impl GitHubClient {
             error!("Empty response body from GET {}", full_url);
             return Err(AppError::GitHubApi("Empty response body".to_string()));
         }
-        debug!("Raw response for {}: {}", full_url, text);
         let repo_json: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
         // Convert to serde_yaml::Value for consistency with config
         let repo_yaml: serde_yaml::Value = serde_yaml::to_value(repo_json)
             .map_err(|e| AppError::GitHubApi(format!("Failed to convert repo JSON to YAML: {}", e)))?;
@@ -568,11 +567,12 @@ impl GitHubClient {
         let read = async {
             let text = self.get(&url).await?.text().await?;
             let access: serde_json::Value = serde_json::from_str(&text)?;
-            actions::checked_actions_setting(repo_name, ACCESS_LEVEL, &serde_yaml::to_value(&access[ACCESS_LEVEL])?)?;
+            actions::checked_actions_setting(repo_name, ACCESS_LEVEL, &serde_yaml::to_value(&access[ACCESS_LEVEL])?)
+                .map_err(|_| AppError::GitHubApi(format!("Invalid live Actions {ACCESS_LEVEL} response")))?;
             access[ACCESS_LEVEL]
                 .as_str()
                 .map(String::from)
-                .ok_or_else(|| AppError::GitHubApi(format!("no `{ACCESS_LEVEL}` in {access}")))
+                .ok_or_else(|| AppError::GitHubApi(format!("Missing `{ACCESS_LEVEL}` in Actions response")))
         };
         read.await.map_err(|e| AppError::GitHubApi(format!("Reading the Actions access level of {}/{} from {url}: {e}", self.org, repo_name)))
     }
@@ -605,7 +605,7 @@ impl GitHubClient {
         let Some(found) = rulesets.into_iter().find(|r| r.name == REQUIRE_CI) else { return Ok(None) };
         let url = format!("{}/repos/{}/{}/rulesets/{}", self.api_url, self.org, repo, found.id);
         let ruleset: serde_json::Value = serde_json::from_str(&self.get(&url).await?.text().await?)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
         parse_require_ci(repo, &ruleset).map(Some)
     }
 
@@ -625,13 +625,13 @@ impl GitHubClient {
     async fn read_org_actions(&self) -> AppResult<OrgActions> {
         let url = format!("{}/orgs/{}/actions/permissions/workflow", self.api_url, self.org);
         let held: serde_json::Value = serde_json::from_str(&self.get(&url).await?.text().await?)
-            .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", url, e)))?;
+            .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
         // Only the fields a config holds: GitHub may add others.
         let fields = json!({
             "default_workflow_permissions": held["default_workflow_permissions"],
             "can_approve_pull_request_reviews": held["can_approve_pull_request_reviews"],
         });
-        serde_json::from_value(fields).map_err(|e| AppError::GitHubApi(format!("Unexpected response from {}: {}", url, e)))
+        serde_json::from_value(fields).map_err(|_| AppError::GitHubApi(format!("Unexpected response from {}", url)))
     }
 
     /// Makes the repo's `Require CI` ruleset require exactly `repo.required_checks`, with exactly
@@ -683,7 +683,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi("Empty response body".to_string()));
                 }
                 let team: TeamResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 if team.name == team_name {
                     Ok(Some(team))
                 } else {
@@ -705,7 +705,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi("Empty response body".to_string()));
                 }
                 let membership: MembershipResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 Ok(Some(membership.role))
             }
             Err(AppError::GitHubResponse { status: reqwest::StatusCode::NOT_FOUND, .. }) => Ok(None),
@@ -745,7 +745,6 @@ impl GitHubClient {
             }
         });
     
-        debug!("Webhook create payload: {}", serde_json::to_string(&body)?);
         info!("Creating webhook for {}/{}", self.org, repo_name);
         self.send_post(&url, body).await?;
         Ok(())
@@ -769,7 +768,6 @@ impl GitHubClient {
             // "remove_events": [] // Optional: Specific events to remove
         });
     
-        debug!("Webhook update payload: {}", serde_json::to_string(&body)?);
         info!("Updating webhook {} for {}/{}", hook_id, self.org, repo_name); // Log hook_id
         self.send_patch(&url, body).await?;
         Ok(())
@@ -1194,7 +1192,7 @@ impl GitHubClient {
                     return Err(AppError::GitHubApi(format!("GET {} returned an empty body instead of the team's permissions", full_url)));
                 }
                 let perms: TeamRepoResponse = serde_json::from_str(&text)
-                    .map_err(|e| AppError::GitHubApi(format!("Failed to parse response from {}: {}", full_url, e)))?;
+                    .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
                 Ok(perms.permissions.level().map(String::from))
             }
             Err(AppError::GitHubResponse { status: reqwest::StatusCode::NOT_FOUND, .. }) => Ok(None),
@@ -1405,7 +1403,8 @@ impl GitHubClient {
         let repo_url = format!("{}/orgs/{}/repos?per_page=100", self.api_url, self.org);
         let repo_json: Vec<serde_json::Value> = self.get_all(&repo_url).await?;
         let mut admission_inventory = if file.and_then(|file| file.actions.as_ref()).is_some_and(|actions| actions.self_hosted_runners.is_some() || actions.approval_policy.is_some()) {
-            Some(repo_json.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<actions::AdmissionRepo>, _>>()?)
+            Some(repo_json.iter().cloned().map(serde_json::from_value).collect::<Result<Vec<actions::AdmissionRepo>, _>>()
+                .map_err(|_| AppError::GitHubApi(format!("Invalid admission inventory from {repo_url}")))?)
         } else {None};
 
         for repo in repo_json {

@@ -129,7 +129,7 @@ impl GitHubHttp {
             };
             return Err(AppError::GitHubResponse {
                 status,
-                message: format!("{method} {url} failed with {status}{exhausted}: {text}"),
+                message: format!("{method} {url} failed with {status}{exhausted}"),
             });
         }
         Err(AppError::GitHubApi(

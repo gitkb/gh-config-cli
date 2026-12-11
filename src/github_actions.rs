@@ -602,7 +602,13 @@ impl GitHubClient {
                         &repo.name,
                         "allowed_actions",
                         &serde_yaml::to_value(mode)?,
-                    )?
+                    )
+                    .map_err(|_| {
+                        AppError::GitHubApi(format!(
+                            "Repo {}: unreadable live allowed_actions mode",
+                            repo.name
+                        ))
+                    })?
                     .as_str()
                         == Some("selected");
                 } else if purpose != ActionsSettingsRead::BeforeApply
@@ -632,8 +638,11 @@ impl GitHubClient {
                     ))
                 })?)?;
                 let observed =
-                    checked_actions_setting(&repo.name, key, &observed).map_err(|error| {
-                        AppError::GitHubApi(format!("Unreadable live Actions setting: {error}"))
+                    checked_actions_setting(&repo.name, key, &observed).map_err(|_| {
+                        AppError::GitHubApi(format!(
+                            "Unreadable live Actions setting {key} for repo {}",
+                            repo.name
+                        ))
                     })?;
                 settings.insert(key.into(), observed);
             }
@@ -705,7 +714,7 @@ impl GitHubClient {
                 }
             }
             let entries: Vec<T> = serde_json::from_value(body[key].clone())
-                .map_err(|e| AppError::GitHubApi(format!("Invalid {key} from {url}: {e}")))?;
+                .map_err(|_| AppError::GitHubApi(format!("Invalid {key} from {url}")))?;
             if entries.is_empty() && next.is_some() {
                 return Err(AppError::GitHubApi(format!(
                     "Empty Actions page {url} has a next page; cannot verify progress"
@@ -738,7 +747,10 @@ impl GitHubClient {
     ) -> AppResult<AdmissionSnapshot> {
         let path = format!("/orgs/{}/actions/permissions/self-hosted-runners", self.org);
         let state = self.actions_value(&path).await?;
-        let mode: RunnerAdmission = serde_json::from_value(state["enabled_repositories"].clone())?;
+        let mode: RunnerAdmission = serde_json::from_value(state["enabled_repositories"].clone())
+            .map_err(|_| {
+            AppError::GitHubApi(format!("Invalid runner-admission mode from {path}"))
+        })?;
         let mut selected_ids = Vec::new();
         let selected_repositories = if mode == RunnerAdmission::Selected {
             let repos: Vec<serde_json::Value> = self
@@ -793,7 +805,12 @@ impl GitHubClient {
                 self.org
             ))
             .await?;
-        serde_json::from_value(state["approval_policy"].clone()).map_err(AppError::Json)
+        serde_json::from_value(state["approval_policy"].clone()).map_err(|_| {
+            AppError::GitHubApi(format!(
+                "Invalid fork-PR approval policy for organization {}",
+                self.org
+            ))
+        })
     }
 
     async fn workflow_settings(&self, repo: &str) -> AppResult<WorkflowSettings> {
@@ -804,9 +821,15 @@ impl GitHubClient {
             ))
             .await?;
         Ok(WorkflowSettings {
-            default_workflow_permissions: Some(serde_json::from_value(
-                state["default_workflow_permissions"].clone(),
-            )?),
+            default_workflow_permissions: Some(
+                serde_json::from_value(state["default_workflow_permissions"].clone()).map_err(
+                    |_| {
+                        AppError::GitHubApi(format!(
+                            "Repo {repo}: invalid live default_workflow_permissions"
+                        ))
+                    },
+                )?,
+            ),
             can_approve_pull_request_reviews: Some(
                 state["can_approve_pull_request_reviews"]
                     .as_bool()
@@ -1138,7 +1161,12 @@ impl GitHubClient {
                 self.org, repo.name
             );
             let live = self.actions_value(&path).await?;
-            let held: ForkApprovalPolicy = serde_json::from_value(live["approval_policy"].clone())?;
+            let held: ForkApprovalPolicy = serde_json::from_value(live["approval_policy"].clone())
+                .map_err(|_| {
+                    AppError::GitHubApi(format!(
+                        "Invalid effective fork-PR approval policy from {path}"
+                    ))
+                })?;
             if held != desired {
                 plan.push(PolicyChange {
                     stage: RepoPolicyStage::Ready,
@@ -5059,10 +5087,16 @@ mod review_regressions {
                         "{source}: {error}"
                     );
                 }
-                if value.is_some() || source == "both" {
+                if value.is_some() && source != "detail" {
+                    // Typed inventory errors retain endpoint context without echoing values.
                     assert!(
-                        error.to_string().contains("archiv")
-                            || error.to_string().contains("invalid type"),
+                        error.to_string().contains("Failed to parse response from")
+                            && error.to_string().contains("/orgs/o/repos?type=all"),
+                        "{source}, {value:?}: {error}"
+                    );
+                } else if value.is_some() || source == "both" {
+                    assert!(
+                        error.to_string().contains("archiv"),
                         "{source}, {value:?}: {error}"
                     );
                 }
@@ -11914,5 +11948,223 @@ mod declared_visibility_tests {
             Some(false)
         );
         assert_eq!(ends_public(repo, None).expect("new"), Some(true));
+    }
+}
+
+#[cfg(test)]
+mod credential_log_tests {
+    use super::*;
+
+    const CHILD_API: &str = "GH_CONFIG_LOG_TEST_CHILD_API";
+    const CHILD_CASE: &str = "GH_CONFIG_LOG_TEST_CHILD_CASE";
+    const AUTH: &str = "SYNTHETIC_LOG_AUTH_CREDENTIAL";
+    const TEMP: &str = "SYNTHETIC_LOG_TEMP_CREDENTIAL";
+    const OPAQUE: &str = "SYNTHETIC_LOG_OPAQUE_RESPONSE";
+    const PASSWORD: &str = "SYNTHETIC_LOG_WEBHOOK_PASSWORD";
+    const QUERY: &str = "SYNTHETIC_LOG_WEBHOOK_QUERY";
+    const TEST: &str = "github::actions::credential_log_tests::api_diagnostics_keep_credentials_out_of_debug_and_trace_output";
+
+    fn config(text: &str) -> Config {
+        Config::from_yaml_str(text, "logging regression").expect("valid fixture")
+    }
+
+    async fn child(api: String, scenario: &str) {
+        env_logger::try_init().expect("isolated logger");
+        let client = GitHubClient {
+            client: crate::github_http::GitHubHttp::new(AUTH),
+            org: "o".into(),
+            api_url: api,
+        };
+        let publication =
+            "org: o\nrepos:\n- name: r\n  visibility: private\n  settings: {visibility: public}\n";
+        let result: AppResult<()> = match scenario {
+            "publication" => client.diff_security_config(&config(publication)).await.map(|drift| {
+                assert!(!drift, "safe publication prerequisites match");
+            }),
+            "sync" => {
+                let saved = tempfile::NamedTempFile::new().expect("config file");
+                std::fs::write(saved.path(), publication).expect("write config");
+                let mut client = client;
+                client.sync(saved.path().to_str().expect("path"), true).await
+            }
+            "http_json" | "http_html" | "malformed_repo" => client.get_repo_settings("r").await.map(|_| ()),
+            "access_level" => client.get_access_level("r").await.map(|_| ()),
+            "live_mode" | "live_enabled" => {
+                let yaml = if scenario == "live_mode" {
+                    "org: o\nrepos: [{name: r, settings: {allowed_actions: selected, github_owned_allowed: false}}]\n"
+                } else {
+                    "org: o\nrepos: [{name: r, settings: {enabled: true}}]\n"
+                };
+                client.read_declared_actions_settings(&config(yaml).repos[0], false, ActionsSettingsRead::Verify).await.map(|_| ())
+            }
+            "webhook_payloads" => {
+                let webhook = crate::config::WebhookConfig {
+                    url: format!("https://synthetic-user:{PASSWORD}@example.invalid/hook?signature={QUERY}"),
+                    content_type: "json".into(),
+                    events: vec!["push".into()],
+                };
+                client.create_webhook("r", &webhook).await.expect("create");
+                client.update_webhook("r", 9, &webhook).await
+            }
+            "org_policy" => client.read_org_actions().await.map(|_| ()),
+            "admission_mode" => client.runner_admission().await.map(|_| ()),
+            "fork_approval" => client.fork_approval().await.map(|_| ()),
+            "workflow_settings" => client.workflow_settings("r").await.map(|_| ()),
+            "inventory_typed" => client.get_all::<AdmissionRepo>(&format!("{}/orgs/o/repos?type=all&per_page=100", client.api_url)).await.map(|_| ()),
+            "group_list" => client.actions_list::<LiveGroup>("/orgs/o/actions/runner-groups?per_page=100", "runner_groups").await.map(|_| ()),
+            "webhook_inventory" => client.get_webhooks("r").await.map(|_| ()),
+            "team" => client.get_team("t").await.map(|_| ()),
+            "membership" => client.get_user_membership("u").await.map(|_| ()),
+            "team_permissions" => client.get_team_repo_permission("t", "r").await.map(|_| ()) ,
+            "projection" => client.diff_config(&config("org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false, self_hosted_runners: {enabled_repositories: none}}\n")).await.map(|_| ()),
+            _ => panic!("unknown test scenario"),
+        };
+        if matches!(scenario, "publication" | "sync" | "webhook_payloads") {
+            result.expect("successful operation");
+        } else {
+            let error = result.expect_err("malformed or rejected API response remains an error");
+            log::error!("Application error: {error}");
+        }
+    }
+
+    async fn response(
+        server: &mut mockito::ServerGuard,
+        method: &str,
+        path: &str,
+        status: usize,
+        body: String,
+        count: usize,
+    ) -> mockito::Mock {
+        server
+            .mock(method, path)
+            .match_header("authorization", format!("Bearer {AUTH}").as_str())
+            .with_status(status)
+            .with_body(body)
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn api_diagnostics_keep_credentials_out_of_debug_and_trace_output() {
+        if let Ok(api) = std::env::var(CHILD_API) {
+            child(api, &std::env::var(CHILD_CASE).expect("child scenario")).await;
+            return;
+        }
+        for level in ["debug", "trace"] {
+            for scenario in [
+                "publication",
+                "sync",
+                "http_json",
+                "http_html",
+                "malformed_repo",
+                "access_level",
+                "live_mode",
+                "live_enabled",
+                "webhook_payloads",
+                "org_policy",
+                "admission_mode",
+                "fork_approval",
+                "workflow_settings",
+                "inventory_typed",
+                "group_list",
+                "webhook_inventory",
+                "team",
+                "membership",
+                "team_permissions",
+                "projection",
+            ] {
+                let mut server = mockito::Server::new_async().await;
+                let mut mocks = Vec::new();
+                let repository = json!({"id":7,"name":"r","full_name":"o/r","private":true,"visibility":"private","archived":false,"temp_clone_token":TEMP,"future_sensitive_field":OPAQUE});
+                match scenario {
+                    "publication" | "sync" => {
+                        mocks.push(response(&mut server, "GET", "/repos/o/r", 200, repository.to_string(), if scenario == "sync" {2} else {1}).await);
+                        mocks.push(response(&mut server, "GET", "/orgs/o/repos?type=all&per_page=100", 200, json!([repository]).to_string(), 1).await);
+                        mocks.push(response(&mut server, "GET", "/orgs/o/actions/permissions/self-hosted-runners", 200, json!({"enabled_repositories":"none"}).to_string(), 1).await);
+                    }
+                    "http_json" => mocks.push(response(&mut server, "GET", "/repos/o/r", 403, json!({"message":OPAQUE,"temp_clone_token":TEMP}).to_string(), 1).await),
+                    "http_html" => mocks.push(response(&mut server, "GET", "/repos/o/r", 502, format!("<html>{TEMP} {OPAQUE}</html>"), 1).await),
+                    "malformed_repo" => mocks.push(response(&mut server, "GET", "/repos/o/r", 200, format!("{{\"temp_clone_token\":\"{TEMP}\", BROKEN"), 1).await),
+                    "access_level" => mocks.push(response(&mut server, "GET", "/repos/o/r/actions/permissions/access", 200, json!({"access_level":TEMP,"future_sensitive_field":OPAQUE}).to_string(), 1).await),
+                    "live_mode" | "live_enabled" => {
+                        let body = if scenario == "live_mode" {json!({"enabled":true,"allowed_actions":TEMP})} else {json!({"enabled":TEMP,"allowed_actions":"all"})};
+                        mocks.push(response(&mut server, "GET", "/repos/o/r/actions/permissions", 200, body.to_string(), 1).await);
+                    }
+                    "webhook_payloads" => {
+                        mocks.push(response(&mut server, "POST", "/repos/o/r/hooks", 204, String::new(), 1).await);
+                        mocks.push(response(&mut server, "PATCH", "/repos/o/r/hooks/9", 204, String::new(), 1).await);
+                    }
+                    "org_policy" => mocks.push(response(&mut server, "GET", "/orgs/o/actions/permissions/workflow", 200, json!({"default_workflow_permissions":TEMP,"can_approve_pull_request_reviews":false}).to_string(), 1).await),
+                    "admission_mode" => mocks.push(response(&mut server, "GET", "/orgs/o/actions/permissions/self-hosted-runners", 200, json!({"enabled_repositories":TEMP}).to_string(), 1).await),
+                    "fork_approval" => mocks.push(response(&mut server, "GET", "/orgs/o/actions/permissions/fork-pr-contributor-approval", 200, json!({"approval_policy":TEMP}).to_string(), 1).await),
+                    "workflow_settings" => mocks.push(response(&mut server, "GET", "/repos/o/r/actions/permissions/workflow", 200, json!({"default_workflow_permissions":TEMP,"can_approve_pull_request_reviews":false}).to_string(), 1).await),
+                    "inventory_typed" => mocks.push(response(&mut server, "GET", "/orgs/o/repos?type=all&per_page=100", 200, json!([{"id":7,"name":"r","private":TEMP}]).to_string(), 1).await),
+                    "group_list" => mocks.push(response(&mut server, "GET", "/orgs/o/actions/runner-groups?per_page=100", 200, json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"inherited":TEMP}]}).to_string(), 1).await),
+                    "webhook_inventory" => mocks.push(response(&mut server, "GET", "/repos/o/r/hooks?per_page=100", 200, json!([{"id":TEMP,"name":"web","active":true,"events":["push"],"config":{"url":"https://example.invalid/hook","content_type":"json"}}]).to_string(), 1).await),
+                    "team" => mocks.push(response(&mut server, "GET", "/orgs/o/teams/t", 200, json!(TEMP).to_string(), 1).await),
+                    "membership" => mocks.push(response(&mut server, "GET", "/orgs/o/memberships/u", 200, json!(TEMP).to_string(), 1).await),
+                    "team_permissions" => mocks.push(response(&mut server, "GET", "/orgs/o/teams/t/repos/o/r", 200, json!(TEMP).to_string(), 1).await),
+                    "projection" => {
+                        mocks.push(response(&mut server, "GET", "/orgs/o/actions/permissions/workflow", 200, json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}).to_string(), 1).await);
+                        mocks.push(response(&mut server, "GET", "/orgs/o/teams?per_page=100", 200, "[]".into(), 1).await);
+                        mocks.push(response(&mut server, "GET", "/orgs/o/repos?per_page=100", 200, json!([{"id":7,"name":"r","private":TEMP}]).to_string(), 1).await);
+                    }
+                    _ => panic!("unknown scenario"),
+                }
+                mocks.push(
+                    server
+                        .mock("GET", mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+                if scenario != "webhook_payloads" {
+                    for method in ["POST", "PUT", "PATCH"] {
+                        mocks.push(
+                            server
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                }
+                let output =
+                    tokio::process::Command::new(std::env::current_exe().expect("test executable"))
+                        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                        .env(CHILD_API, server.url())
+                        .env(CHILD_CASE, scenario)
+                        .env("RUST_LOG", level)
+                        .env_remove("GITHUB_TOKEN")
+                        .env_remove("GH_TOKEN")
+                        .output()
+                        .await
+                        .expect("isolated logging subprocess");
+                assert!(
+                    output.status.success(),
+                    "{scenario}/{level}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                for canary in [AUTH, TEMP, OPAQUE, PASSWORD, QUERY] {
+                    assert!(
+                        !combined.contains(canary),
+                        "synthetic credential escaped in {scenario}/{level}"
+                    );
+                }
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("returned"),
+                    "safe HTTP diagnostics remain visible: {scenario}/{level}"
+                );
+                for mock in mocks {
+                    mock.assert_async().await;
+                }
+            }
+        }
     }
 }
