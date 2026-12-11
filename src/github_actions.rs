@@ -2862,6 +2862,14 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
                 }
             }
         }
+        // Private snapshot sharing does not apply to an explicitly retained
+        // public target. Preserve any declaration; discard only imported scope.
+        if retained_transfer
+            && declared.is_some_and(|row| !row.settings.contains_key(ACCESS_LEVEL))
+            && written_public(repo).is_ok_and(|public| public == Some(true))
+        {
+            repo.settings.remove(ACCESS_LEVEL);
+        }
         if (repo.actions.as_ref().is_some_and(|a| a.is_managed())
             || retained_transfer
             || declared.is_some_and(|row| has_policy_dependency(file, row))
@@ -4369,6 +4377,464 @@ mod review_regressions {
             );
         }
         mocks
+    }
+
+    async fn retained_publication_fixture(
+        server: &mut mockito::ServerGuard,
+        sharing: &str,
+    ) -> Vec<mockito::Mock> {
+        let transfer = json!({"id":7,"name":"t","full_name":"o/t","private":true,"visibility":"private","archived":false});
+        let workflow = json!({"id":8,"name":"w","full_name":"o/w","private":false,"visibility":"public","archived":false});
+        let mut routes = vec![
+            (
+                "/orgs/o/actions/permissions/workflow".to_string(),
+                json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+            ),
+            ("/orgs/o/teams?per_page=100".to_string(), json!([])),
+            ("/orgs/o/members?per_page=100".to_string(), json!([])),
+            (
+                "/orgs/o/repos?per_page=100".to_string(),
+                json!([transfer.clone(), workflow.clone()]),
+            ),
+            ("/repos/o/t".to_string(), transfer.clone()),
+            ("/repos/o/old".to_string(), transfer),
+            ("/repos/o/w".to_string(), workflow),
+            (
+                "/repos/o/t/actions/permissions/access".to_string(),
+                json!({"access_level":sharing}),
+            ),
+        ];
+        for name in ["t", "w"] {
+            routes.push((format!("/repos/o/{name}/hooks?per_page=100"), json!([])));
+            routes.push((
+                format!("/repos/o/{name}/rulesets?includes_parents=false&per_page=100"),
+                json!([]),
+            ));
+            routes.push((format!("/repos/o/{name}/actions/permissions/workflow"),json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})));
+        }
+        let mut mocks = Vec::new();
+        for (path, body) in routes {
+            mocks.push(
+                server
+                    .mock("GET", path.as_str())
+                    .with_body(body.to_string())
+                    .expect_at_least(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        mocks
+    }
+
+    fn retained_publication_text(
+        alias: bool,
+        on_transfer: bool,
+        legacy: bool,
+        target: &str,
+        access: Option<&str>,
+    ) -> String {
+        let name = if alias { "old" } else { "t" };
+        let mut settings = "new_owner: destination".to_string();
+        if !target.is_empty() {
+            settings.push_str(&format!(", {target}"));
+        }
+        if let Some(access) = access {
+            settings.push_str(&format!(", access_level: {access}"));
+        }
+        if on_transfer && legacy {
+            settings.push_str(", default_workflow_permissions: write");
+        }
+        let transfer_policy = if on_transfer && !legacy {
+            "  actions: {default_workflow_permissions: write}\n"
+        } else {
+            ""
+        };
+        let workflow_policy = if on_transfer {
+            String::new()
+        } else {
+            format!(
+                "  {}: {{default_workflow_permissions: write}}\n",
+                if legacy { "settings" } else { "actions" }
+            )
+        };
+        format!("org: o\nrepos:\n- name: {name}\n  settings: {{{settings}}}\n{transfer_policy}- name: w\n{workflow_policy}")
+    }
+
+    #[tokio::test]
+    async fn exported_retained_publication_does_not_acquire_private_only_sharing() {
+        for sharing in ["user", "organization", "enterprise"] {
+            for target in ["visibility: public", "private: false"] {
+                for alias in [false, true] {
+                    for on_transfer in [false, true] {
+                        for legacy in [false, true] {
+                            for explicit_none in [false, true] {
+                                let mut server = mockito::Server::new_async().await;
+                                let mut forbidden = Vec::new();
+                                for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+                                    forbidden.push(
+                                        server
+                                            .mock(method, mockito::Matcher::Any)
+                                            .expect(0)
+                                            .create_async()
+                                            .await,
+                                    );
+                                }
+                                let _fixture =
+                                    retained_publication_fixture(&mut server, sharing).await;
+                                let text = retained_publication_text(
+                                    alias,
+                                    on_transfer,
+                                    legacy,
+                                    target,
+                                    explicit_none.then_some("none"),
+                                );
+                                let saved = file(&text);
+                                let path = saved.path().to_str().expect("path");
+                                client(&server)
+                                    .generate_config_and_write(path, true)
+                                    .await
+                                    .expect("valid publication preview");
+                                assert_eq!(
+                                    std::fs::read_to_string(path).expect("preview unchanged"),
+                                    text
+                                );
+                                client(&server)
+                                    .generate_config_and_write(path, false)
+                                    .await
+                                    .expect("valid publication export");
+                                let exported = Config::from_file_with_defaults(path, None)
+                                    .expect("reload export");
+                                check_archived(&exported).expect("valid archive intent");
+                                check_access_levels(&exported).expect(
+                                    "export must remain accepted by sync/security input validation",
+                                );
+                                let transfer = exported
+                                    .repos
+                                    .iter()
+                                    .find(|r| r.name == "t")
+                                    .expect("canonical transfer");
+                                assert_eq!(
+                                    written_public(transfer).expect("public target"),
+                                    Some(true)
+                                );
+                                assert_eq!(
+                                    transfer.settings.get(ACCESS_LEVEL).and_then(|v| v.as_str()),
+                                    explicit_none.then_some("none")
+                                );
+                                assert_eq!(
+                                    transfer.settings.get("new_owner").and_then(|v| v.as_str()),
+                                    Some("destination")
+                                );
+                                for mock in forbidden {
+                                    mock.assert_async().await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_publication_preserves_nonpublic_and_invalid_sharing_controls() {
+        for target in ["visibility: private", "visibility: internal", ""] {
+            for sharing in ["user", "organization", "enterprise"] {
+                for alias in [false, true] {
+                    for unread in [false, true] {
+                        let mut server = mockito::Server::new_async().await;
+                        let mut forbidden = Vec::new();
+                        for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+                            forbidden.push(
+                                server
+                                    .mock(method, mockito::Matcher::Any)
+                                    .expect(0)
+                                    .create_async()
+                                    .await,
+                            );
+                        }
+                        let fixture = retained_publication_fixture(&mut server, sharing).await;
+                        let _unread = if unread {
+                            fixture[7].remove_async().await;
+                            Some(
+                                server
+                                    .mock("GET", "/repos/o/t/actions/permissions/access")
+                                    .with_status(403)
+                                    .expect_at_least(0)
+                                    .create_async()
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let text = retained_publication_text(
+                            alias,
+                            false,
+                            alias,
+                            target,
+                            unread.then_some(sharing),
+                        );
+                        let saved = file(&text);
+                        let path = saved.path().to_str().expect("path");
+                        client(&server)
+                            .generate_config_and_write(path, false)
+                            .await
+                            .expect("nonpublic or unread declaration export");
+                        let exported = Config::from_file_with_defaults(path, None).expect("reload");
+                        check_access_levels(&exported).expect("valid local settings");
+                        let repo = exported
+                            .repos
+                            .iter()
+                            .find(|r| r.name == "t")
+                            .expect("transfer");
+                        assert_ne!(written_public(repo).expect("target"), Some(true));
+                        assert_eq!(
+                            repo.settings.get(ACCESS_LEVEL).and_then(|v| v.as_str()),
+                            Some(sharing)
+                        );
+                        for mock in forbidden {
+                            mock.assert_async().await;
+                        }
+                    }
+                }
+            }
+        }
+        let mut server = mockito::Server::new_async().await;
+        let mut forbidden = Vec::new();
+        for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+            forbidden.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        let _fixture = retained_publication_fixture(&mut server, "organization").await;
+        let text = retained_publication_text(false, false, false, "", None).replacen(
+            "  settings:",
+            "  visibility: public\n  settings:",
+            1,
+        );
+        let saved = file(&text);
+        let path = saved.path().to_str().expect("path");
+        client(&server)
+            .generate_config_and_write(path, false)
+            .await
+            .expect("creation-only visibility still imports current private state");
+        let exported = Config::from_file_with_defaults(path, None).expect("reload");
+        let repo = exported.repos.iter().find(|r| r.name == "t").expect("repo");
+        assert_eq!(repo.visibility.as_deref(), Some("private"));
+        assert_eq!(
+            repo.settings.get(ACCESS_LEVEL).and_then(|v| v.as_str()),
+            Some("organization")
+        );
+        for mock in forbidden {
+            mock.assert_async().await;
+        }
+        for target in ["visibility: public", "private: false"] {
+            for sharing in ["user", "organization", "enterprise"] {
+                let mut server = mockito::Server::new_async().await;
+                let mut forbidden = Vec::new();
+                for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+                    forbidden.push(
+                        server
+                            .mock(method, mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await,
+                    );
+                }
+                let text = retained_publication_text(false, false, false, target, Some(sharing));
+                let saved = file(&text);
+                let path = saved.path().to_str().expect("path");
+                let mut api = client(&server);
+                for operation in ["preview", "export", "security", "dry-run", "apply"] {
+                    let result = match operation {
+                        "preview" => api.generate_config_and_write(path, true).await,
+                        "export" => api.generate_config_and_write(path, false).await,
+                        "security" => api.diff_security(path).await.map(|_| ()),
+                        _ => api.sync(path, operation == "dry-run").await,
+                    };
+                    assert!(result
+                        .expect_err("explicit incompatible sharing is never normalized away")
+                        .to_string()
+                        .contains(ACCESS_LEVEL));
+                    assert_eq!(std::fs::read_to_string(path).expect("unchanged"), text);
+                }
+                for mock in forbidden {
+                    mock.assert_async().await;
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_publication_original_and_exported_commands_enforce_fresh_admission() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+        for (alias, target, explicit_none) in [
+            (false, "visibility: public", false),
+            (true, "private: false", false),
+            (false, "private: false", true),
+            (true, "visibility: public", true),
+        ] {
+            let mut exporting = mockito::Server::new_async().await;
+            let mut export_forbidden = Vec::new();
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                export_forbidden.push(
+                    exporting
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let _fixture = retained_publication_fixture(&mut exporting, "organization").await;
+            let text = retained_publication_text(
+                alias,
+                false,
+                alias,
+                target,
+                explicit_none.then_some("none"),
+            );
+            let original = file(&text);
+            let saved = file(&text);
+            let exported_path = saved.path().to_str().expect("path");
+            client(&exporting)
+                .generate_config_and_write(exported_path, false)
+                .await
+                .expect("usable publication export");
+            for path in [original.path().to_str().expect("original"), exported_path] {
+                for safe in [false, true] {
+                    let mut fresh = mockito::Server::new_async().await;
+                    let mut forbidden = Vec::new();
+                    for method in ["GET", "POST", "PATCH", "PUT", "DELETE"] {
+                        forbidden.push(
+                            fresh
+                                .mock(method, mockito::Matcher::Any)
+                                .expect(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let parsed = Config::from_file_with_defaults(path, None).expect("config");
+                    let name = parsed
+                        .repos
+                        .iter()
+                        .find(|r| r.settings.contains_key("new_owner"))
+                        .expect("transfer")
+                        .name
+                        .clone();
+                    let published = Arc::new(AtomicBool::new(false));
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let mut mocks = Vec::new();
+                    for endpoint in ["/repos/o/t", "/repos/o/old"] {
+                        let state = Arc::clone(&published);
+                        mocks.push(fresh.mock("GET",endpoint).with_body_from_request(move |_|json!({"id":7,"name":"t","full_name":"o/t","private":!state.load(Ordering::SeqCst),"visibility":if state.load(Ordering::SeqCst){"public"}else{"private"},"archived":false}).to_string().into_bytes()).expect_at_least(0).create_async().await);
+                    }
+                    let state = Arc::clone(&published);
+                    mocks.push(fresh.mock("GET","/orgs/o/repos?type=all&per_page=100").with_body_from_request(move |_|json!([{"id":7,"name":"t","full_name":"o/t","private":!state.load(Ordering::SeqCst),"visibility":if state.load(Ordering::SeqCst){"public"}else{"private"},"archived":false},{"id":8,"name":"w","full_name":"o/w","private":false,"visibility":"public","archived":false}]).to_string().into_bytes()).expect_at_least(0).create_async().await);
+                    for (endpoint, body) in [
+                        (
+                            "/repos/o/w",
+                            json!({"id":8,"name":"w","full_name":"o/w","private":false,"visibility":"public","archived":false}),
+                        ),
+                        (
+                            "/orgs/o/actions/permissions/workflow",
+                            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+                        ),
+                        (
+                            "/repos/o/w/actions/permissions/workflow",
+                            json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}),
+                        ),
+                        (
+                            "/orgs/o/actions/permissions/self-hosted-runners",
+                            json!({"enabled_repositories":if safe{"none"}else{"all"}}),
+                        ),
+                    ] {
+                        mocks.push(
+                            fresh
+                                .mock("GET", endpoint)
+                                .with_body(body.to_string())
+                                .expect_at_least(0)
+                                .create_async()
+                                .await,
+                        );
+                    }
+                    let state = Arc::clone(&published);
+                    let recorded = Arc::clone(&events);
+                    mocks.push(
+                        fresh
+                            .mock("PATCH", format!("/repos/o/{name}").as_str())
+                            .match_body(mockito::Matcher::Json(if target == "private: false" {
+                                json!({"private":false})
+                            } else {
+                                json!({"visibility":"public"})
+                            }))
+                            .with_body_from_request(move |_| {
+                                state.store(true, Ordering::SeqCst);
+                                recorded.lock().expect("events").push("publication");
+                                b"{}".to_vec()
+                            })
+                            .expect(usize::from(safe))
+                            .create_async()
+                            .await,
+                    );
+                    let recorded = Arc::clone(&events);
+                    mocks.push(
+                        fresh
+                            .mock("POST", format!("/repos/o/{name}/transfer").as_str())
+                            .match_body(mockito::Matcher::Json(json!({"new_owner":"destination"})))
+                            .with_status(202)
+                            .with_body_from_request(move |_| {
+                                recorded.lock().expect("events").push("transfer");
+                                b"{}".to_vec()
+                            })
+                            .expect(usize::from(safe))
+                            .create_async()
+                            .await,
+                    );
+                    let mut api = client(&fresh);
+                    for operation in ["plan", "security", "dry-run", "apply"] {
+                        let result = match operation {
+                            "plan" => api.plan_actions_policy(&parsed).await.map(|_| ()),
+                            "security" => api.diff_security(path).await.map(|_| ()),
+                            _ => api.sync(path, operation == "dry-run").await,
+                        };
+                        if safe {
+                            result.expect("original and roundtrip command acceptance");
+                        } else {
+                            assert!(result
+                                .expect_err("unsafe live runner admission refuses publication")
+                                .to_string()
+                                .to_ascii_lowercase()
+                                .contains("runner"));
+                        }
+                        if operation != "apply" {
+                            assert!(events.lock().expect("events").is_empty());
+                        }
+                    }
+                    assert_eq!(
+                        *events.lock().expect("events"),
+                        if safe {
+                            vec!["publication", "transfer"]
+                        } else {
+                            vec![]
+                        }
+                    );
+                    assert_eq!(published.load(Ordering::SeqCst), safe);
+                    for mock in mocks.into_iter().chain(forbidden) {
+                        mock.assert_async().await;
+                    }
+                }
+            }
+            for mock in export_forbidden {
+                mock.assert_async().await;
+            }
+        }
     }
 
     #[tokio::test]

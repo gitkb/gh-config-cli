@@ -1346,9 +1346,17 @@ impl GitHubClient {
          }
 
          // Never replace a config with one that wouldn't load: every later command, this one included, would refuse it.
-         let validated = Config::from_yaml_str(&yaml_content, config_path).map_err(|e| {
-             AppError::Config(format!("The config generated from the org doesn't load, so {config_path} is left as it is: {e}"))
-         })?;
+        let validated = Config::from_yaml_str(&yaml_content, config_path)
+            .and_then(|validated| {
+                check_archived(&validated)?;
+                check_access_levels(&validated)?;
+                Ok(validated)
+            })
+            .map_err(|e| {
+                AppError::Config(format!(
+                    "The config generated from the org doesn't load, so {config_path} is left as it is: {e}"
+                ))
+            })?;
          if dry_run {
              let preview = serde_yaml::to_string(&config_for_display(&validated))?;
              println!("Dry run: Would write the following config to {} (webhook URLs and unclassified setting values redacted):\n{}", config_path, preview);
