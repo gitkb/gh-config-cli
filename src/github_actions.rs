@@ -2828,21 +2828,23 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             .repos
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(&repo.name));
+        let retained_transfer =
+            retain_transfers && declared.is_some_and(|row| row.settings.contains_key("new_owner"));
         repo.actions = declared.and_then(|r| r.actions.clone());
         // A current no-op is only a snapshot. Keep pending transfer requests so
         // future workflow drift still receives the original pre-write guards.
-        if let Some(declared) =
-            declared.filter(|row| retain_transfers && row.settings.contains_key("new_owner"))
-        {
+        if let Some(declared) = declared.filter(|_| retained_transfer) {
             for key in ["new_owner", "team_ids"] {
                 if let Some(value) = declared.settings.get(key) {
                     repo.settings.insert(key.into(), value.clone());
                 }
             }
         }
-        // A retained permission increase must keep the restriction that makes
-        // its later write safe. Other repository settings still import live state.
-        if declared.is_some_and(|row| has_visibility_policy_dependency(file, row)) {
+        // Retained authority and transfers keep their security prerequisites.
+        // Other repository settings still import live state.
+        if retained_transfer
+            || declared.is_some_and(|row| has_visibility_policy_dependency(file, row))
+        {
             if let Some(declared) = declared {
                 for key in ["visibility", "private"] {
                     if let Some(value) = declared.settings.get(key) {
@@ -2851,7 +2853,9 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
                 }
             }
         }
-        if let Some(declared) = declared.filter(|row| has_permissive_policy(file, row)) {
+        if let Some(declared) =
+            declared.filter(|row| retained_transfer || has_permissive_policy(file, row))
+        {
             for (key, _) in ACTIONS_SETTING_FIELDS {
                 if let Some(value) = declared.settings.get(key) {
                     repo.settings.insert(key.into(), value.clone());
@@ -2859,6 +2863,7 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             }
         }
         if (repo.actions.as_ref().is_some_and(|a| a.is_managed())
+            || retained_transfer
             || declared.is_some_and(|row| has_policy_dependency(file, row))
             || file
                 .actions
@@ -4364,6 +4369,255 @@ mod review_regressions {
             );
         }
         mocks
+    }
+
+    #[tokio::test]
+    async fn retained_transfer_export_keeps_prerequisites_and_fresh_sync_order() {
+        use std::sync::{Arc, Mutex};
+        let cases = [
+            (false, false, "private", None),
+            (true, false, "boolean", None),
+            (false, true, "internal", None),
+            (true, true, "private", None),
+            (false, false, "access", None),
+            (false, false, "private", Some(0)),
+            (false, false, "private", Some(1)),
+            (false, false, "private", Some(2)),
+            (false, false, "private", Some(3)),
+            (false, false, "private", Some(4)),
+        ];
+        for (alias, legacy, mode, failed_stage) in cases {
+            let mut server = mockito::Server::new_async().await;
+            let transfer = json!({"id":7,"name":"t","full_name":"o/t","private":mode=="access","visibility":if mode=="access"{"private"}else{"public"},"archived":true,"allow_squash_merge":false});
+            let workflow = json!({"id":8,"name":"w","full_name":"o/w","private":false,"visibility":"public","archived":false});
+            let mut fixture = vec![
+                get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await,
+                get(&mut server, "/orgs/o/teams?per_page=100", json!([])).await,
+                get(&mut server, "/orgs/o/members?per_page=100", json!([])).await,
+                get(&mut server, "/orgs/o/repos?per_page=100", json!([transfer.clone(),workflow.clone()])).await,
+                get(&mut server, "/repos/o/t", transfer.clone()).await,
+                get(&mut server, "/repos/o/w", workflow.clone()).await,
+                get(&mut server, "/repos/o/w/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await,
+            ];
+            for name in ["t", "w"] {
+                fixture.push(
+                    get(
+                        &mut server,
+                        &format!("/repos/o/{name}/hooks?per_page=100"),
+                        json!([]),
+                    )
+                    .await,
+                );
+                fixture.push(
+                    get(
+                        &mut server,
+                        &format!("/repos/o/{name}/rulesets?includes_parents=false&per_page=100"),
+                        json!([]),
+                    )
+                    .await,
+                );
+            }
+            if mode == "access" {
+                fixture.push(
+                    get(
+                        &mut server,
+                        "/repos/o/t/actions/permissions/access",
+                        json!({"access_level":"organization"}),
+                    )
+                    .await,
+                );
+            }
+            if alias {
+                fixture.push(get(&mut server, "/repos/o/old", transfer.clone()).await);
+            }
+            let name = if alias { "old" } else { "t" };
+            let policy = if legacy { "settings" } else { "actions" };
+            let visibility_field = match mode {
+                "boolean" => "private: true",
+                "internal" => "visibility: internal",
+                _ => "visibility: private",
+            };
+            let text=format!("org: o\nrepos:\n- name: {name}\n  settings: {{new_owner: destination, team_ids: [11], archived: false, {visibility_field}, enabled: false, allowed_actions: selected, github_owned_allowed: false, verified_allowed: false, patterns_allowed: ['safe/*'], access_level: none, allow_squash_merge: true}}\n- name: w\n  {policy}: {{default_workflow_permissions: write}}\n");
+            let saved = file(&text);
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("distinct positive workflow no-op export");
+            let exported = Config::from_file_with_defaults(path, None).expect("reload export");
+            let retained = exported
+                .repos
+                .iter()
+                .find(|r| r.name == "t")
+                .expect("transfer");
+            if mode == "boolean" {
+                assert_eq!(
+                    retained.settings.get("private").and_then(|v| v.as_bool()),
+                    Some(true)
+                );
+            } else {
+                assert_eq!(
+                    retained.settings.get("visibility").and_then(|v| v.as_str()),
+                    Some(if mode == "internal" {
+                        "internal"
+                    } else {
+                        "private"
+                    })
+                );
+            }
+            assert_eq!(
+                retained.settings.get("archived").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+            assert_eq!(
+                retained.settings.get("enabled").and_then(|v| v.as_bool()),
+                Some(false)
+            );
+            assert_eq!(
+                retained.settings.get("patterns_allowed"),
+                Some(&serde_yaml::to_value(vec!["safe/*"]).expect("patterns"))
+            );
+            assert_eq!(
+                retained
+                    .settings
+                    .get("access_level")
+                    .and_then(|v| v.as_str()),
+                Some("none")
+            );
+            assert_eq!(
+                retained
+                    .settings
+                    .get("allow_squash_merge")
+                    .and_then(|v| v.as_bool()),
+                Some(false),
+                "unrelated live import behavior"
+            );
+            assert!(retained.actions.is_none());
+            assert!(exported.actions.is_none());
+            let mut fresh = mockito::Server::new_async().await;
+            let mut mocks=vec![
+                get(&mut fresh,"/orgs/o/repos?type=all&per_page=100",json!([transfer.clone(),workflow.clone()])).await,
+                fresh.mock("GET","/repos/o/t").with_body(transfer.to_string()).expect(if mode=="internal"{2}else{1}).create_async().await,
+                fresh.mock("GET","/repos/o/w").with_body(workflow.to_string()).expect(usize::from(failed_stage.is_none())).create_async().await,
+                get(&mut fresh,"/orgs/o/actions/permissions/workflow",json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await,
+                get(&mut fresh,"/repos/o/w/actions/permissions/workflow",json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await,
+                get(&mut fresh,"/repos/o/t/actions/permissions",json!({"enabled":true,"allowed_actions":"all"})).await,
+            ];
+            if mode == "access" {
+                mocks.push(
+                    get(
+                        &mut fresh,
+                        "/repos/o/t/actions/permissions/access",
+                        json!({"access_level":"organization"}),
+                    )
+                    .await,
+                );
+            }
+            mocks.push(
+                get(
+                    &mut fresh,
+                    "/orgs/o",
+                    json!({"id":1,"login":"o","type":"Organization","plan":{"name":"enterprise"}}),
+                )
+                .await,
+            );
+            let mut stages = vec![
+                (
+                    "PATCH",
+                    "/repos/o/t",
+                    json!({"archived":false}),
+                    "unarchive",
+                ),
+                (
+                    "PATCH",
+                    "/repos/o/t",
+                    if mode == "boolean" {
+                        json!({"private":true})
+                    } else {
+                        json!({"visibility":if mode=="internal"{"internal"}else{"private"}})
+                    },
+                    "visibility",
+                ),
+                (
+                    "PUT",
+                    "/repos/o/t/actions/permissions",
+                    json!({"enabled":false,"allowed_actions":"selected"}),
+                    "permissions",
+                ),
+                (
+                    "PUT",
+                    "/repos/o/t/actions/permissions/access",
+                    json!({"access_level":"none"}),
+                    "access",
+                ),
+                (
+                    "PUT",
+                    "/repos/o/t/actions/permissions/selected-actions",
+                    json!({"github_owned_allowed":false,"verified_allowed":false,"patterns_allowed":["safe/*"]}),
+                    "selected",
+                ),
+                (
+                    "POST",
+                    "/repos/o/t/transfer",
+                    json!({"new_owner":"destination","team_ids":[11]}),
+                    "transfer",
+                ),
+            ];
+            if mode == "access" {
+                stages.remove(1);
+            }
+            let events = Arc::new(Mutex::new(Vec::new()));
+            for (index, (method, endpoint, body, label)) in stages.iter().enumerate() {
+                let recorded = Arc::clone(&events);
+                let label = *label;
+                mocks.push(
+                    fresh
+                        .mock(method, *endpoint)
+                        .match_body(mockito::Matcher::Json(body.clone()))
+                        .with_status(if failed_stage == Some(index) {
+                            403
+                        } else {
+                            200
+                        })
+                        .with_body_from_request(move |_| {
+                            recorded.lock().expect("events").push(label);
+                            b"{}".to_vec()
+                        })
+                        .expect(usize::from(
+                            failed_stage.is_none_or(|failure| index <= failure),
+                        ))
+                        .create_async()
+                        .await,
+                );
+            }
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                mocks.push(
+                    fresh
+                        .mock(method, mockito::Matcher::Any)
+                        .expect(0)
+                        .create_async()
+                        .await,
+                );
+            }
+            let result = client(&fresh).sync(path, false).await;
+            if failed_stage.is_some() {
+                assert!(result
+                    .expect_err("prerequisite failure stops transfer")
+                    .to_string()
+                    .contains("403"));
+            } else {
+                result.expect("prerequisites then transfer");
+            }
+            let expected = stages
+                .iter()
+                .take(failed_stage.map_or(stages.len(), |stage| stage + 1))
+                .map(|s| s.3)
+                .collect::<Vec<_>>();
+            assert_eq!(*events.lock().expect("events"), expected);
+            for mock in mocks {
+                mock.assert_async().await;
+            }
+        }
     }
 
     #[tokio::test]

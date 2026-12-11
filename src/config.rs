@@ -445,15 +445,23 @@ fn yaml_input_error(path: &str, error: serde_yaml::Error) -> crate::error::AppEr
     crate::error::AppError::Config(format!("{path}: invalid YAML{location}"))
 }
 
+fn read_config_yaml(mut reader: impl std::io::Read, path: &str) -> crate::error::AppResult<Value> {
+    let mut bytes = Vec::new();
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(crate::error::AppError::Io)?;
+    serde_yaml::from_slice(&bytes).map_err(|error| yaml_input_error(path, error))
+}
+
 impl Config {
     /// Loads config from main file, optionally merging with defaults.config.yaml if present.
     pub fn from_file_with_defaults(main_path: &str, defaults_path: Option<&str>) -> crate::error::AppResult<Self> {
         let main_file = std::fs::File::open(main_path).map_err(crate::error::AppError::Io)?;
-        let mut main_config: Value = serde_yaml::from_reader(main_file).map_err(|error| yaml_input_error(main_path, error))?;
+        let mut main_config = read_config_yaml(main_file, main_path)?;
 
         if let Some(defaults_path) = defaults_path {
             if let Ok(defaults_file) = std::fs::File::open(defaults_path) {
-                let defaults_config: Value = serde_yaml::from_reader(defaults_file).map_err(|error| yaml_input_error(defaults_path, error))?;
+                let defaults_config = read_config_yaml(defaults_file, defaults_path)?;
                 main_config = merge_with_defaults(main_config, defaults_config);
             }
         }
@@ -1186,6 +1194,100 @@ mod policy_conflict_tests {
 #[cfg(test)]
 mod boundary_regression_tests {
     use super::*;
+
+    #[test]
+    fn config_reader_keeps_partial_read_failures_and_successful_short_reads() {
+        struct FaultingReader {
+            prefix: &'static [u8],
+            kind: std::io::ErrorKind,
+        }
+        impl std::io::Read for FaultingReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.prefix.is_empty() {
+                    return Err(std::io::Error::from(self.kind));
+                }
+                let n = buffer.len().min(self.prefix.len());
+                buffer[..n].copy_from_slice(&self.prefix[..n]);
+                self.prefix = &self.prefix[n..];
+                Ok(n)
+            }
+        }
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            for prefix in [b"".as_slice(), b"org: o\n".as_slice()] {
+                let error = read_config_yaml(FaultingReader { prefix, kind }, "config.yaml")
+                    .expect_err("stream did not reach EOF");
+                assert!(
+                    matches!(error,crate::error::AppError::Io(ref error) if error.kind()==kind)
+                );
+            }
+        }
+        struct ShortReader {
+            interrupted: bool,
+            bytes: &'static [u8],
+        }
+        impl std::io::Read for ShortReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                let n = buffer.len().min(self.bytes.len()).min(1);
+                buffer[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+        let value = read_config_yaml(
+            ShortReader {
+                interrupted: false,
+                bytes: b"org: o\n",
+            },
+            "config.yaml",
+        )
+        .expect("short reads and interruption succeed");
+        assert_eq!(value["org"].as_str(), Some("o"));
+        let directory = tempfile::tempdir().expect("directory");
+        let main = directory.path().join("main.yaml");
+        std::fs::write(&main, "org: o\n").expect("main");
+        assert_eq!(
+            Config::from_file_with_defaults(
+                main.to_str().expect("path"),
+                Some(
+                    directory
+                        .path()
+                        .join("absent.yaml")
+                        .to_str()
+                        .expect("missing")
+                )
+            )
+            .expect("unopenable optional defaults stay ignored")
+            .org,
+            "o"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_read_failures_remain_io_errors() {
+        let directory = tempfile::tempdir().expect("directory");
+        let directory_path = directory.path().to_str().expect("path");
+        let error = Config::from_file_with_defaults(directory_path, None)
+            .expect_err("directory cannot be read");
+        assert!(matches!(error, crate::error::AppError::Io(_)), "{error}");
+        let main = tempfile::NamedTempFile::new().expect("main");
+        std::fs::write(main.path(), "org: o\n").expect("valid main");
+        if std::fs::File::open(directory.path()).is_ok() {
+            let error = Config::from_file_with_defaults(
+                main.path().to_str().expect("path"),
+                Some(directory_path),
+            )
+            .expect_err("opened defaults stream read failure");
+            assert!(matches!(error, crate::error::AppError::Io(_)), "{error}");
+        }
+    }
 
     #[test]
     fn raw_yaml_parse_errors_expose_only_source_and_location() {
