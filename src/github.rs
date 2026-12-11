@@ -1254,13 +1254,7 @@ impl GitHubClient {
 
          // Add default webhook if present
          if let Some(default_webhook) = &config.default_webhook {
-             yaml_content.push_str("default_webhook:\n");
-             yaml_content.push_str(&format!("  url: {}\n", default_webhook.url));
-             yaml_content.push_str(&format!("  content_type: {}\n", default_webhook.content_type));
-             yaml_content.push_str("  events:\n");
-             for event in &default_webhook.events {
-                 yaml_content.push_str(&format!("  - {}\n", event));
-             }
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("default_webhook", default_webhook)]))?);
              yaml_content.push_str("\n");
          }
 
@@ -1297,13 +1291,8 @@ impl GitHubClient {
                      yaml_content.push_str("  use_default_webhook: true\n");
                  }
                  if let Some(webhook) = &repo.webhook {
-                     yaml_content.push_str("  webhook:\n");
-                     yaml_content.push_str(&format!("    url: {}\n", webhook.url));
-                     yaml_content.push_str(&format!("    content_type: {}\n", webhook.content_type));
-                     yaml_content.push_str("    events:\n");
-                     for event in &webhook.events {
-                         yaml_content.push_str(&format!("    - {}\n", event));
-                     }
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("webhook", webhook)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                  }
                 if !repo.required_checks.is_empty() {
                     yaml_content.push_str("  required_checks:\n");
@@ -1351,11 +1340,12 @@ impl GitHubClient {
          }
 
          // Never replace a config with one that wouldn't load: every later command, this one included, would refuse it.
-         Config::from_yaml_str(&yaml_content, config_path).map_err(|e| {
+         let validated = Config::from_yaml_str(&yaml_content, config_path).map_err(|e| {
              AppError::Config(format!("The config generated from the org doesn't load, so {config_path} is left as it is: {e}"))
          })?;
          if dry_run {
-             println!("Dry run: Would write the following config to {}:\n{}", config_path, yaml_content);
+             let preview = serde_yaml::to_string(&config_for_display(&validated))?;
+             println!("Dry run: Would write the following config to {} (webhook URLs redacted to hosts):\n{}", config_path, preview);
          } else {
              println!("Writing generated config to {}", config_path);
              let mut file = File::create(config_path).map_err(AppError::Io)?;
@@ -1898,8 +1888,12 @@ impl GitHubClient {
         let github_yaml = serde_yaml::to_string(&diff_github_config)?;
         let local_yaml = serde_yaml::to_string(&diff_local_config)?;
 
-        // Compute and print diff
-        let diff = TextDiff::from_lines(&github_yaml, &local_yaml);
+        // Compare complete intent; display-only redaction must never hide drift.
+        let has_diffs = github_yaml != local_yaml;
+        let webhook_url_changes = webhook_url_change_descriptions(&diff_github_config, &diff_local_config);
+        let github_display = serde_yaml::to_string(&config_for_display(&diff_github_config))?;
+        let local_display = serde_yaml::to_string(&config_for_display(&diff_local_config))?;
+        let diff = TextDiff::from_lines(&github_display, &local_display);
 
         // Corrected: Bind the configured builder to ensure it lives long enough
         let mut unified_diff = diff.unified_diff();
@@ -1907,12 +1901,10 @@ impl GitHubClient {
             .context_radius(3)                           // Configure it
             .header("GitHub (Normalized)", "Local Config (Normalized)"); // Configure it further
 
-        let mut has_diffs = false;
         let mut output_buffer = String::new();
 
         // Iterate using the named builder instance
         for hunk in unified_diff_builder.iter_hunks() { // Now using the variable that lives long enough
-            has_diffs = true;
             output_buffer.push_str(&format!(
                 "@@ {} @@\n",
                 hunk.header()
@@ -1934,6 +1926,7 @@ impl GitHubClient {
             println!("+++ Local Config (Normalized)"); // Adjusted header
             print!("{}", output_buffer);
         }
+        for change in webhook_url_changes { println!("{change}"); }
         if !label_drift.is_empty() {
             println!("Labels sync would write:");
             for change in &label_drift {
@@ -1948,6 +1941,75 @@ impl GitHubClient {
     }
 }
 
+
+/// A human-readable marker never contains webhook capability paths or URL credentials.
+fn redacted_webhook_url(value: &str) -> String {
+    match reqwest::Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+    {
+        Some(host) => format!("<redacted webhook URL; host: {host}>"),
+        None => "<redacted webhook URL>".into(),
+    }
+}
+
+/// Clone display data without changing full export intent or resolving default membership.
+fn config_for_display(config: &Config) -> Config {
+    let mut display = config.clone();
+    if let Some(webhook) = display.default_webhook.as_mut() {
+        webhook.url = redacted_webhook_url(&webhook.url);
+    }
+    for repo in &mut display.repos {
+        if let Some(webhook) = repo.webhook.as_mut() {
+            webhook.url = redacted_webhook_url(&webhook.url);
+        }
+    }
+    display
+}
+
+/// Name URL changes even when their display markers are identical on the same host.
+fn webhook_url_change_descriptions(live: &Config, desired: &Config) -> Vec<String> {
+    let describe = |label: &str, old: Option<&WebhookConfig>, new: Option<&WebhookConfig>| {
+        if old.map(|hook| hook.url.as_str()) == new.map(|hook| hook.url.as_str()) {
+            return None;
+        }
+        let endpoint = |hook: Option<&WebhookConfig>| {
+            hook.map(|hook| redacted_webhook_url(&hook.url))
+                .unwrap_or_else(|| "<none>".into())
+        };
+        Some(format!(
+            "Webhook URL differs for {label}: {} -> {} (credential details redacted)",
+            endpoint(old),
+            endpoint(new)
+        ))
+    };
+    let mut changes = Vec::new();
+    changes.extend(describe(
+        "default webhook",
+        live.default_webhook.as_ref(),
+        desired.default_webhook.as_ref(),
+    ));
+    let names: std::collections::BTreeSet<_> = live
+        .repos
+        .iter()
+        .chain(&desired.repos)
+        .map(|repo| repo.name.as_str())
+        .collect();
+    for name in names {
+        let old = live
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .and_then(|repo| repo.webhook.as_ref());
+        let new = desired
+            .repos
+            .iter()
+            .find(|repo| repo.name == name)
+            .and_then(|repo| repo.webhook.as_ref());
+        changes.extend(describe(&format!("repository {name}"), old, new));
+    }
+    changes
+}
 
 /// `events` in the order configs and comparisons use: GitHub's own order means nothing.
 fn sorted(events: &[String]) -> Vec<String> {
@@ -3501,5 +3563,311 @@ assignments:
         let body = r#"[{"url": "u", "config": {"url": "http://example.com", "content_type": "json"}, "events": []}]"#;
         let err = serde_json::from_str::<Vec<WebhookResponse>>(body).expect_err("a hook without an id must not parse");
         assert!(err.to_string().contains("missing field `id`"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod webhook_preview_tests {
+    use super::*;
+
+    const CHILD_API: &str = "GH_CONFIG_PREVIEW_TEST_API";
+    const CHILD_CASE: &str = "GH_CONFIG_PREVIEW_TEST_CASE";
+    const TEST: &str = "github::webhook_preview_tests::previews_redact_webhook_capabilities_without_changing_export_or_drift";
+    const TOKEN: &str = "SYNTHETIC_PREVIEW_PATH_CREDENTIAL";
+    const PASSWORD: &str = "SYNTHETIC_PREVIEW_PASSWORD";
+    const QUERY: &str = "SYNTHETIC_PREVIEW_QUERY_CREDENTIAL";
+    const FRAGMENT: &str = "SYNTHETIC_PREVIEW_FRAGMENT_CREDENTIAL";
+
+    fn hook_url() -> String {
+        format!("https://synthetic-user:{PASSWORD}@discord.com/api/webhooks/7/{TOKEN}?signature={QUERY}#{FRAGMENT}")
+    }
+
+    async fn child(api: String, scenario: &str) {
+        env_logger::try_init().expect("isolated logger");
+        let client = GitHubClient {
+            client: GitHubHttp::new("synthetic-preview-auth"),
+            org: "o".into(),
+            api_url: api,
+        };
+        if scenario.starts_with("export_") {
+            let url = match scenario {
+                "export_invalid" => format!("relative/{TOKEN}?signature={QUERY}"),
+                "export_multiline" => format!("relative\n{TOKEN}: {QUERY}\n{FRAGMENT}"),
+                _ => hook_url(),
+            };
+            let scalar = serde_json::to_string(&url).expect("quoted URL");
+            let name = if scenario == "export_existing" {
+                "r"
+            } else {
+                "retained-r"
+            };
+            let webhook = format!("{{url: {scalar}, content_type: json, events: [push]}}");
+            let yaml = if scenario == "export_default" {
+                format!("org: o\ndefault_webhook: {webhook}\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  use_default_webhook: true\n")
+            } else {
+                format!("org: o\nrepos:\n- name: {name}\n  actions: {{default_workflow_permissions: read}}\n  webhook: {webhook}\n")
+            };
+            let file = tempfile::NamedTempFile::new().expect("config file");
+            std::fs::write(file.path(), &yaml).expect("write config");
+            let path = file.path().to_str().expect("path");
+            let declared = Config::from_file_with_defaults(path, None).expect("input config");
+            client
+                .generate_config_and_write(path, true)
+                .await
+                .expect("dry-run export");
+            assert_eq!(
+                std::fs::read_to_string(path).expect("unchanged source"),
+                yaml
+            );
+            println!("END_SYNTHETIC_PREVIEW");
+            client
+                .generate_config_and_write(path, false)
+                .await
+                .expect("full export");
+            let exported =
+                Config::from_file_with_defaults(path, None).expect("validated full export reload");
+            let repo = exported
+                .repos
+                .iter()
+                .find(|repo| repo.name == name)
+                .expect("retained repository");
+            assert_eq!(
+                repo.actions, declared.repos[0].actions,
+                "policy remains intact"
+            );
+            if scenario == "export_default" {
+                assert_eq!(exported.default_webhook.as_ref().expect("default").url, url);
+                assert!(repo.use_default_webhook);
+            } else if scenario == "export_existing" {
+                assert!(
+                    exported
+                        .default_webhook
+                        .as_ref()
+                        .is_some_and(|hook| hook.url == url)
+                        || repo.webhook.as_ref().is_some_and(|hook| hook.url == url)
+                );
+            } else {
+                assert_eq!(
+                    repo.webhook.as_ref().expect("retained webhook").url,
+                    url,
+                    "file keeps exact capability URL bytes"
+                );
+            }
+        } else {
+            let snapshot = client
+                .generate_unfiltered_config_from_org(None)
+                .await
+                .expect("live snapshot");
+            assert!(
+                snapshot.unread.is_empty(),
+                "fixture must describe verified live state"
+            );
+            let mut desired = snapshot.config;
+            assert!(
+                desired.default_webhook.is_some(),
+                "live hook must be imported"
+            );
+            let mut url = hook_url();
+            if scenario == "diff_url" {
+                url.push_str("_changed");
+            }
+            if scenario == "diff_userinfo" {
+                url = url.replace(PASSWORD, &format!("{PASSWORD}_changed"));
+            }
+            if scenario == "diff_path" {
+                url = url.replace(TOKEN, &format!("{TOKEN}_changed"));
+            }
+            if scenario == "diff_query" {
+                url = url.replace(QUERY, &format!("{QUERY}_changed"));
+            }
+            if scenario == "diff_host" {
+                url = url.replace("discord.com", "other.example.invalid");
+            }
+            if let Some(hook) = desired.default_webhook.as_mut() {
+                hook.url.clone_from(&url);
+                if scenario == "diff_events" {
+                    hook.events.push("issues".into());
+                }
+            }
+            for repo in &mut desired.repos {
+                if let Some(hook) = repo.webhook.as_mut() {
+                    hook.url.clone_from(&url);
+                    if scenario == "diff_events" {
+                        hook.events.push("issues".into());
+                    }
+                }
+            }
+            assert_eq!(
+                client.diff_config(&desired).await.expect("ordinary diff"),
+                scenario != "diff_same",
+                "rendering must preserve full-value drift semantics"
+            );
+        }
+    }
+
+    async fn get(
+        server: &mut mockito::ServerGuard,
+        path: &str,
+        body: serde_json::Value,
+        count: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_header("authorization", "Bearer synthetic-preview-auth")
+            .with_body(body.to_string())
+            .expect(count)
+            .create_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn previews_redact_webhook_capabilities_without_changing_export_or_drift() {
+        if let Ok(api) = std::env::var(CHILD_API) {
+            child(api, &std::env::var(CHILD_CASE).expect("case")).await;
+            return;
+        }
+        for level in [None, Some("debug"), Some("trace")] {
+            for scenario in [
+                "export_retained",
+                "export_default",
+                "export_existing",
+                "export_invalid",
+                "export_multiline",
+                "diff_url",
+                "diff_userinfo",
+                "diff_path",
+                "diff_query",
+                "diff_events",
+                "diff_same",
+                "diff_host",
+            ] {
+                let mut server = mockito::Server::new_async().await;
+                let mut mocks = Vec::new();
+                let existing = scenario == "export_existing" || scenario.starts_with("diff_");
+                mocks.push(get(&mut server, "/orgs/o/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), 2).await);
+                mocks.push(get(&mut server, "/orgs/o/teams?per_page=100", json!([]), 2).await);
+                mocks.push(get(&mut server, "/orgs/o/members?per_page=100", json!([]), 2).await);
+                let repo = json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false});
+                mocks.push(
+                    get(
+                        &mut server,
+                        "/orgs/o/repos?per_page=100",
+                        if existing {
+                            json!([repo.clone()])
+                        } else {
+                            json!([])
+                        },
+                        2,
+                    )
+                    .await,
+                );
+                if existing {
+                    mocks.push(get(&mut server, "/repos/o/r", repo, 2).await);
+                    mocks.push(get(&mut server, "/repos/o/r/hooks?per_page=100", json!([{"id":9,"url":"https://api.github.com/repos/o/r/hooks/9","name":"web","active":true,"events":["push"],"config":{"url":hook_url(),"content_type":"json"}}]), 2).await);
+                    mocks.push(
+                        get(
+                            &mut server,
+                            "/repos/o/r/rulesets?includes_parents=false&per_page=100",
+                            json!([]),
+                            2,
+                        )
+                        .await,
+                    );
+                    if scenario == "export_existing" {
+                        mocks.push(get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), 2).await);
+                    }
+                } else {
+                    mocks.push(
+                        server
+                            .mock("GET", "/repos/o/retained-r")
+                            .with_status(404)
+                            .expect(2)
+                            .create_async()
+                            .await,
+                    );
+                }
+                for method in ["GET", "POST", "PATCH", "PUT"] {
+                    mocks.push(
+                        server
+                            .mock(method, mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await,
+                    );
+                }
+                let mut command =
+                    tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+                command
+                    .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                    .env(CHILD_API, server.url())
+                    .env(CHILD_CASE, scenario)
+                    .env_remove("GH_TOKEN")
+                    .env_remove("GITHUB_TOKEN");
+                if let Some(level) = level {
+                    command.env("RUST_LOG", level);
+                } else {
+                    command.env_remove("RUST_LOG");
+                }
+                let output = command.output().await.expect("isolated preview subprocess");
+                assert!(
+                    output.status.success(),
+                    "{scenario}/{level:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let combined = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+                for canary in [TOKEN, PASSWORD, QUERY, FRAGMENT] {
+                    assert!(
+                        !combined.contains(canary),
+                        "webhook capability escaped in {scenario}/{level:?}"
+                    );
+                }
+                if scenario.starts_with("export_") {
+                    let start = stdout.find("Dry run:").expect("preview caption");
+                    let (_, yaml) = stdout[start..].split_once('\n').expect("preview YAML");
+                    let yaml = yaml
+                        .split("END_SYNTHETIC_PREVIEW")
+                        .next()
+                        .expect("preview boundary");
+                    let preview: serde_yaml::Value =
+                        serde_yaml::from_str(yaml).expect("readable preview");
+                    let name = if scenario == "export_existing" {
+                        "r"
+                    } else {
+                        "retained-r"
+                    };
+                    let repo = preview["repos"]
+                        .as_sequence()
+                        .expect("repositories")
+                        .iter()
+                        .find(|repo| repo["name"].as_str() == Some(name))
+                        .expect("retained repository is visible");
+                    assert_eq!(
+                        repo["actions"]["default_workflow_permissions"].as_str(),
+                        Some("read")
+                    );
+                    assert!(yaml.contains("redacted"));
+                    if !matches!(scenario, "export_invalid" | "export_multiline") {
+                        assert!(yaml.contains("discord.com"));
+                    }
+                    if scenario == "export_default" {
+                        assert_eq!(repo["use_default_webhook"].as_bool(), Some(true));
+                    }
+                }
+                if matches!(
+                    scenario,
+                    "diff_url" | "diff_userinfo" | "diff_path" | "diff_query" | "diff_host"
+                ) {
+                    assert!(
+                        stdout.contains("Webhook URL differs for repository r"),
+                        "hidden URL changes must be explicit"
+                    );
+                    assert!(stdout.contains("redacted"));
+                }
+                for mock in mocks {
+                    mock.assert_async().await;
+                }
+            }
+        }
     }
 }

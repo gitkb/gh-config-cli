@@ -12101,7 +12101,7 @@ mod credential_log_tests {
                     "workflow_settings" => mocks.push(response(&mut server, "GET", "/repos/o/r/actions/permissions/workflow", 200, json!({"default_workflow_permissions":TEMP,"can_approve_pull_request_reviews":false}).to_string(), 1).await),
                     "inventory_typed" => mocks.push(response(&mut server, "GET", "/orgs/o/repos?type=all&per_page=100", 200, json!([{"id":7,"name":"r","private":TEMP}]).to_string(), 1).await),
                     "group_list" => mocks.push(response(&mut server, "GET", "/orgs/o/actions/runner-groups?per_page=100", 200, json!({"total_count":1,"runner_groups":[{"id":1,"name":"Default","allows_public_repositories":false,"inherited":TEMP}]}).to_string(), 1).await),
-                    "webhook_inventory" => mocks.push(response(&mut server, "GET", "/repos/o/r/hooks?per_page=100", 200, json!([{"id":TEMP,"name":"web","active":true,"events":["push"],"config":{"url":"https://example.invalid/hook","content_type":"json"}}]).to_string(), 1).await),
+                    "webhook_inventory" => mocks.push(response(&mut server, "GET", "/repos/o/r/hooks?per_page=100", 200, json!([{"id":TEMP,"url":"https://api.github.com/repos/o/r/hooks/9","name":"web","active":true,"events":["push"],"config":{"url":"https://example.invalid/hook","content_type":"json"}}]).to_string(), 1).await),
                     "team" => mocks.push(response(&mut server, "GET", "/orgs/o/teams/t", 200, json!(TEMP).to_string(), 1).await),
                     "membership" => mocks.push(response(&mut server, "GET", "/orgs/o/memberships/u", 200, json!(TEMP).to_string(), 1).await),
                     "team_permissions" => mocks.push(response(&mut server, "GET", "/orgs/o/teams/t/repos/o/r", 200, json!(TEMP).to_string(), 1).await),
