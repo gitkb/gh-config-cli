@@ -1689,7 +1689,7 @@ impl GitHubClient {
             let (mut current, pattern_support) = match found {
                 Some(current) => (current, None),
                 None => {
-                    if actions::requires_existing_security_scope(&config, repo)? {
+                    if actions::requires_existing_security_scope(&config, repo, &repository_observations)? {
                         return Err(actions::missing_security_scope(repo));
                     }
                     if !dry_run {
