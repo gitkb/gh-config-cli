@@ -4374,6 +4374,20 @@ mod malformed_setting_output_tests {
                 rows.push(Case { key: "actions", yaml: format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, {key}: {value}}}\n"), snapshot: false });
             }
         }
+        let duplicate = serde_json::to_string(CANARIES[0]).expect("quoted duplicate key");
+        for yaml in [
+            format!(
+                "org: o\nrepos: [{{name: r, settings: {{{duplicate}: true, {duplicate}: false}}}}]\n"
+            ),
+            format!("org: o\nrunner_groups: [{{{duplicate}: true, {duplicate}: false}}]\n"),
+            format!("org: o\nactions: {{{duplicate}: true, {duplicate}: false}}\n"),
+        ] {
+            rows.push(Case {
+                key: "invalid YAML",
+                yaml,
+                snapshot: false,
+            });
+        }
         rows
     }
 

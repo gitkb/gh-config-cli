@@ -435,15 +435,25 @@ fn config_type_error_context(path: &serde_path_to_error::Path) -> Option<String>
     })
 }
 
+/// Raw YAML errors can quote duplicate keys before typed diagnostics run.
+/// Keep only the source label and numeric parser location at this boundary.
+fn yaml_input_error(path: &str, error: serde_yaml::Error) -> crate::error::AppError {
+    let location = error
+        .location()
+        .map(|location| format!(" at line {}, column {}", location.line(), location.column()))
+        .unwrap_or_default();
+    crate::error::AppError::Config(format!("{path}: invalid YAML{location}"))
+}
+
 impl Config {
     /// Loads config from main file, optionally merging with defaults.config.yaml if present.
     pub fn from_file_with_defaults(main_path: &str, defaults_path: Option<&str>) -> crate::error::AppResult<Self> {
         let main_file = std::fs::File::open(main_path).map_err(crate::error::AppError::Io)?;
-        let mut main_config: Value = serde_yaml::from_reader(main_file).map_err(crate::error::AppError::Serialization)?;
+        let mut main_config: Value = serde_yaml::from_reader(main_file).map_err(|error| yaml_input_error(main_path, error))?;
 
         if let Some(defaults_path) = defaults_path {
             if let Ok(defaults_file) = std::fs::File::open(defaults_path) {
-                let defaults_config: Value = serde_yaml::from_reader(defaults_file).map_err(crate::error::AppError::Serialization)?;
+                let defaults_config: Value = serde_yaml::from_reader(defaults_file).map_err(|error| yaml_input_error(defaults_path, error))?;
                 main_config = merge_with_defaults(main_config, defaults_config);
             }
         }
@@ -453,7 +463,7 @@ impl Config {
 
     /// Reads a config from YAML text; `main_path` names it in errors. Checked like a config file.
     pub fn from_yaml_str(text: &str, main_path: &str) -> crate::error::AppResult<Self> {
-        Self::from_value(serde_yaml::from_str(text).map_err(crate::error::AppError::Serialization)?, main_path)
+        Self::from_value(serde_yaml::from_str(text).map_err(|error| yaml_input_error(main_path, error))?, main_path)
     }
 
     fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
@@ -1176,6 +1186,71 @@ mod policy_conflict_tests {
 #[cfg(test)]
 mod boundary_regression_tests {
     use super::*;
+
+    #[test]
+    fn raw_yaml_parse_errors_expose_only_source_and_location() {
+        const CANARY: &str = "SYNTHETIC_YAML_DUPLICATE_CREDENTIAL";
+        for text in [
+            format!("org: o\nrunner_groups: [{{{CANARY}: true, {CANARY}: false}}]\n"),
+            format!(
+                "org: o\nrepos: [{{name: r, settings: {{{CANARY}: true, {CANARY}: false}}}}]\n"
+            ),
+            format!("org: o\nactions: {{{CANARY}: true, {CANARY}: false}}\n"),
+        ] {
+            let main = tempfile::NamedTempFile::new().expect("main");
+            let defaults = tempfile::NamedTempFile::new().expect("defaults");
+            let main_path = main.path().to_str().expect("main path");
+            let defaults_path = defaults.path().to_str().expect("defaults path");
+            std::fs::write(main.path(), &text).expect("malformed main");
+            let from_file = Config::from_file_with_defaults(main_path, None)
+                .expect_err("duplicate key")
+                .to_string();
+            let from_text = Config::from_yaml_str(&text, main_path)
+                .expect_err("duplicate key")
+                .to_string();
+            std::fs::write(main.path(), "org: o\n").expect("valid main");
+            std::fs::write(defaults.path(), &text).expect("malformed defaults");
+            let from_defaults = Config::from_file_with_defaults(main_path, Some(defaults_path))
+                .expect_err("duplicate defaults key")
+                .to_string();
+            for (error, source) in [
+                (from_file, main_path),
+                (from_text, main_path),
+                (from_defaults, defaults_path),
+            ] {
+                assert!(
+                    error.contains(source)
+                        && error.contains("invalid YAML")
+                        && error.contains("line ")
+                        && error.contains("column "),
+                    "{error}"
+                );
+                assert!(!error.contains(CANARY));
+            }
+            let valid = format!(
+                "repos: [{{name: r, settings: {{new_owner: '{CANARY}', team_ids: [11, 22]}}}}]\n"
+            );
+            std::fs::write(defaults.path(), valid).expect("valid defaults");
+            let parsed = Config::from_file_with_defaults(main_path, Some(defaults_path))
+                .expect("valid defaults still merge");
+            assert_eq!(parsed.org, "o");
+            assert_eq!(
+                parsed.repos[0]
+                    .settings
+                    .get("new_owner")
+                    .and_then(Value::as_str),
+                Some(CANARY)
+            );
+            assert_eq!(
+                parsed.repos[0].settings.get("team_ids"),
+                Some(&serde_yaml::to_value(vec![11, 22]).expect("IDs"))
+            );
+        }
+        let unlocated: serde_yaml::Error = serde::de::Error::custom(CANARY);
+        let error = yaml_input_error("config.yaml", unlocated).to_string();
+        assert!(error.contains("config.yaml: invalid YAML"));
+        assert!(!error.contains(CANARY));
+    }
 
     #[test]
     fn empty_actions_cannot_hide_mixed_legacy_policy() {

@@ -2803,6 +2803,7 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
     let Some(file) = file else {
         return;
     };
+    let retain_transfers = retains_workflow_authority(file);
     if let Some(declared) = &file.actions {
         config.actions = Some(declared.clone());
     } else if config.actions.as_ref().is_some_and(|live| {
@@ -2828,6 +2829,17 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(&repo.name));
         repo.actions = declared.and_then(|r| r.actions.clone());
+        // A current no-op is only a snapshot. Keep pending transfer requests so
+        // future workflow drift still receives the original pre-write guards.
+        if let Some(declared) =
+            declared.filter(|row| retain_transfers && row.settings.contains_key("new_owner"))
+        {
+            for key in ["new_owner", "team_ids"] {
+                if let Some(value) = declared.settings.get(key) {
+                    repo.settings.insert(key.into(), value.clone());
+                }
+            }
+        }
         // A retained permission increase must keep the restriction that makes
         // its later write safe. Other repository settings still import live state.
         if declared.is_some_and(|row| has_visibility_policy_dependency(file, row)) {
@@ -2865,6 +2877,7 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
     // still security intent. Do not drop the entire entry while exporting live state.
     for declared in file.repos.iter().filter(|r| {
         r.actions.as_ref().is_some_and(|a| a.is_managed())
+            || retain_transfers && r.settings.contains_key("new_owner")
             || has_policy_dependency(file, r)
             || file
                 .actions
@@ -4351,6 +4364,133 @@ mod review_regressions {
             );
         }
         mocks
+    }
+
+    #[tokio::test]
+    async fn exported_noop_keeps_transfer_guard_after_future_workflow_drift() {
+        for legacy in [false, true] {
+            for alias in [false, true] {
+                for missing_transfer in [false, true] {
+                    for wanted in [
+                        "default_workflow_permissions: write",
+                        "can_approve_pull_request_reviews: true",
+                    ] {
+                        let mut server = mockito::Server::new_async().await;
+                        let fixture = export_fixture(&mut server, "r").await;
+                        fixture[7].remove_async().await;
+                        let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true})).await;
+                        let _alias = if alias {
+                            Some(get(&mut server, "/repos/o/old", json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false})).await)
+                        } else {
+                            None
+                        };
+                        let _missing = if missing_transfer {
+                            Some(
+                                server
+                                    .mock("GET", "/repos/o/pending-transfer")
+                                    .with_status(404)
+                                    .create_async()
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let name = if alias { "old" } else { "r" };
+                        let transfer_fields = "new_owner: destination, team_ids: [11, 22]";
+                        let settings = if missing_transfer {
+                            String::new()
+                        } else {
+                            transfer_fields.to_string()
+                        };
+                        let policy_row = if legacy {
+                            format!(
+                                "- name: {name}\n  settings: {{{settings}{}{wanted}}}\n",
+                                if settings.is_empty() { "" } else { ", " }
+                            )
+                        } else {
+                            format!("- name: {name}\n  settings: {{{settings}}}\n  actions: {{{wanted}}}\n")
+                        };
+                        let extra = if missing_transfer {
+                            format!("- name: pending-transfer\n  settings: {{{transfer_fields}}}\n")
+                        } else {
+                            String::new()
+                        };
+                        let text = format!("org: o\nrepos:\n{policy_row}{extra}");
+                        let saved = file(&text);
+                        let path = saved.path().to_str().expect("path");
+                        client(&server)
+                            .generate_config_and_write(path, false)
+                            .await
+                            .expect("verified workflow no-op remains exportable");
+                        let exported =
+                            Config::from_file_with_defaults(path, None).expect("reload export");
+                        let transfer_name = if missing_transfer {
+                            "pending-transfer"
+                        } else {
+                            "r"
+                        };
+                        let transfer = exported
+                            .repos
+                            .iter()
+                            .find(|r| r.name == transfer_name)
+                            .expect("transfer row retained");
+                        assert_eq!(
+                            transfer.settings.get("new_owner").and_then(|v| v.as_str()),
+                            Some("destination")
+                        );
+                        assert_eq!(
+                            transfer.settings.get("team_ids"),
+                            Some(&serde_yaml::to_value(vec![11, 22]).expect("team IDs"))
+                        );
+                        for operation in ["plan", "security", "dry-run", "apply"] {
+                            let mut future = mockito::Server::new_async().await;
+                            let mut mocks = vec![
+                                future.mock("GET", "/orgs/o/repos?type=all&per_page=100").with_body(json!([{"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false}]).to_string()).expect(1).create_async().await,
+                                future.mock("GET", "/orgs/o/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}).to_string()).expect(1).create_async().await,
+                                future.mock("GET", "/repos/o/r/actions/permissions/workflow").with_body(json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}).to_string()).expect(1).create_async().await,
+                            ];
+                            if missing_transfer {
+                                mocks.push(
+                                    future
+                                        .mock("GET", "/repos/o/pending-transfer")
+                                        .with_status(404)
+                                        .expect(1)
+                                        .create_async()
+                                        .await,
+                                );
+                            }
+                            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                                mocks.push(
+                                    future
+                                        .mock(method, mockito::Matcher::Any)
+                                        .expect(0)
+                                        .create_async()
+                                        .await,
+                                );
+                            }
+                            let mut api = client(&future);
+                            let result = match operation {
+                                "plan" => api.plan_actions_policy(&exported).await.map(|_| ()),
+                                "security" => api.diff_security(path).await.map(|_| ()),
+                                _ => api.sync(path, operation == "dry-run").await,
+                            };
+                            let error = result
+                                .expect_err(
+                                    "future drift must retain original pre-write transfer refusal",
+                                )
+                                .to_string();
+                            assert!(
+                                error.contains("transfer"),
+                                "{operation}/{legacy}/{alias}/{missing_transfer}: {error}"
+                            );
+                            for mock in mocks {
+                                mock.assert_async().await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

@@ -126,3 +126,53 @@ fn security_guard_rejects_unknown_visibility_without_api_access() {
         );
     }
 }
+
+#[test]
+fn duplicate_yaml_keys_never_echo_credentials_in_actual_cli_output() {
+    const CANARY: &str = "SYNTHETIC_CLI_YAML_DUPLICATE_CREDENTIAL";
+    for text in [
+        format!("org: o\nrunner_groups: [{{{CANARY}: true, {CANARY}: false}}]\n"),
+        format!("org: o\nrepos: [{{name: r, settings: {{{CANARY}: true, {CANARY}: false}}}}]\n"),
+    ] {
+        for level in [None, Some("debug"), Some("trace")] {
+            for security_only in [false, true] {
+                let config = tempfile::NamedTempFile::new().expect("config");
+                std::fs::write(config.path(), &text).expect("malformed file");
+                let path = config.path().to_str().expect("path");
+                let mut command = Command::new(env!("CARGO_BIN_EXE_gh-config"));
+                command
+                    .env_remove("GH_TOKEN")
+                    .env_remove("RUST_LOG")
+                    .env("GITHUB_TOKEN", "synthetic-yaml-auth")
+                    .args(["diff", path]);
+                if security_only {
+                    command.arg("--security-only");
+                }
+                if let Some(level) = level {
+                    command.env("RUST_LOG", level);
+                }
+                let output = command.output().expect("actual CLI");
+                assert_eq!(
+                    output.status.code(),
+                    Some(if security_only { 2 } else { 1 })
+                );
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!combined.contains(CANARY));
+                assert!(
+                    combined.contains(path)
+                        && combined.contains("invalid YAML")
+                        && combined.contains("line ")
+                        && combined.contains("column ")
+                );
+                assert_eq!(
+                    std::fs::read_to_string(config.path()).expect("unchanged"),
+                    text
+                );
+            }
+        }
+    }
+}
