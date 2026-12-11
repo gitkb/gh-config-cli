@@ -59,20 +59,22 @@ fn security_guard_has_documented_exit_codes_and_no_api_dependency_when_unmanaged
 #[test]
 fn rename_publication_chain_fails_both_sync_and_security_guard_before_api_access() {
     let mut config = tempfile::NamedTempFile::new().expect("config");
-    writeln!(config, "org: example\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {{enabled_repositories: selected, selected_repositories: [source]}}\nrepos:\n- name: source\n  settings: {{name: destination}}\n- name: destination\n  settings: {{visibility: public}}\n").expect("write");
+    writeln!(config, "org: example\nactions:\n  default_workflow_permissions: write\n  can_approve_pull_request_reviews: true\n  self_hosted_runners: {{enabled_repositories: selected, selected_repositories: [source]}}\nrepos:\n- name: source\n  settings: {{name: SYNTHETIC_RENAME_SECRET}}\n- name: SYNTHETIC_RENAME_SECRET\n  settings: {{visibility: public}}\n").expect("write");
     let path = config.path().to_str().expect("path");
     let guard = guard(path, Some("test-token"), true).expect("run security guard");
     assert_eq!(guard.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&guard.stderr)
-        .contains("rename target `destination` is also configured"));
+        .contains("repos[0].settings.name: rename target is also configured at repos[1]"));
     let sync = Command::new(env!("CARGO_BIN_EXE_gh-config"))
         .env("GITHUB_TOKEN", "test-token")
         .args(["sync", path, "--dry-run"])
         .output()
         .expect("run sync");
     assert_eq!(sync.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&guard.stderr).contains("SYNTHETIC_RENAME_SECRET"));
+    assert!(!String::from_utf8_lossy(&sync.stderr).contains("SYNTHETIC_RENAME_SECRET"));
     assert!(String::from_utf8_lossy(&sync.stderr)
-        .contains("rename target `destination` is also configured"));
+        .contains("repos[0].settings.name: rename target is also configured at repos[1]"));
 }
 
 #[test]

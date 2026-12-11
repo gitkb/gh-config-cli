@@ -47,6 +47,7 @@ struct UnfilteredConfig {
     unrecorded: Vec<String>,
     access_observations: std::collections::BTreeMap<String, Option<String>>,
     repository_observations: std::collections::BTreeMap<String, actions::ImportedRepositoryObservation>,
+    workflow_observations: std::collections::BTreeMap<String, crate::config::WorkflowSettings>,
 }
 /// The repo ruleset `required_checks` is kept in. gh-config owns every rule in it.
 const REQUIRE_CI: &str = "Require CI";
@@ -1216,8 +1217,9 @@ impl GitHubClient {
             check_archived(file)?;
             check_access_levels(file)?;
         }
-        let UnfilteredConfig { mut config, mut unread, unrecorded, repository_observations, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let UnfilteredConfig { mut config, mut unread, unrecorded, repository_observations, workflow_observations, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
         let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread, &repository_observations).await?;
+        self.verify_export_transfer_scope(canonical_file.as_ref(), &repository_observations, &workflow_observations).await?;
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
             println!("Declarations preserved for unresolved live state: {}", unread.join(", "));
@@ -1612,7 +1614,7 @@ impl GitHubClient {
             default_labels: file.map(|file| file.default_labels.clone()).unwrap_or_default(),
         };
         let policy_observations = self.populate_actions_policy(&mut config, file, &mut unread, admission_inventory.as_deref()).await?;
-        actions::merge_imported_repository_observations(&mut repository_observations, policy_observations)?;
+        actions::merge_imported_repository_observations(&mut repository_observations, policy_observations.repositories)?;
         for repo in &mut config.repos {
             if let Some(archive) = repository_observations.get(&repo.name.to_ascii_lowercase()).and_then(|known| known.archived) {
                 if archive { repo.settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true)); }
@@ -1621,7 +1623,7 @@ impl GitHubClient {
                 unread.retain(|entry| entry != &resolved);
             }
         }
-        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations, repository_observations })
+        Ok(UnfilteredConfig { config, unread, unrecorded, access_observations, repository_observations, workflow_observations: policy_observations.workflows })
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
@@ -4329,6 +4331,49 @@ mod malformed_setting_output_tests {
             snapshot: false,
         });
         rows.push(Case {key:"default_workflow_permissions",yaml:format!("org: o\nrepos:\n- name: {scalar}\n  settings: {{default_workflow_permissions: {scalar}}}\n"),snapshot:true});
+        for key in [
+            "allows_public_repositories",
+            "restricted_to_workflows",
+            "selected_workflows",
+            "name",
+        ] {
+            let defaults = [
+                ("name", "Default"),
+                ("allows_public_repositories", "false"),
+                ("restricted_to_workflows", "false"),
+                ("selected_workflows", "[]"),
+            ]
+            .into_iter()
+            .filter(|(field, _)| *field != key)
+            .map(|(field, value)| format!("{field}: {value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+            for (index, value) in values.iter().enumerate() {
+                if key == "name" && (index == 0 || index == 3) {
+                    continue;
+                }
+                rows.push(Case {
+                    key,
+                    yaml: format!("org: o\nrunner_groups: [{{{defaults}, {key}: {value}}}]\n"),
+                    snapshot: false,
+                });
+            }
+        }
+        for value in &values {
+            rows.push(Case {
+                key: "runner_groups",
+                yaml: format!("org: o\nrunner_groups: {value}\n"),
+                snapshot: false,
+            });
+            rows.push(Case {
+                key: "runner_groups",
+                yaml: format!("org: o\nrunner_groups: [{value}]\n"),
+                snapshot: false,
+            });
+            for key in ["approval_policy", "self_hosted_runners"] {
+                rows.push(Case { key: "actions", yaml: format!("org: o\nactions: {{default_workflow_permissions: read, can_approve_pull_request_reviews: false, {key}: {value}}}\n"), snapshot: false });
+            }
+        }
         rows
     }
 

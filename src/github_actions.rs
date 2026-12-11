@@ -9,6 +9,49 @@ use crate::config::{
     ForkApprovalPolicy, RunnerAdmission, RunnerGroup, SelfHostedRunners, WorkflowSettings,
 };
 
+#[derive(Default)]
+pub(super) struct ImportedActionsPolicy {
+    pub repositories: std::collections::BTreeMap<u64, RepositoryObservation>,
+    // Only successful live reads belong here; retained declarations are not evidence.
+    pub workflows: std::collections::BTreeMap<String, WorkflowSettings>,
+}
+
+fn workflow_permissions_increase(desired: &WorkflowSettings, held: &WorkflowSettings) -> bool {
+    desired.default_workflow_permissions == Some(crate::config::WorkflowPermissions::Write)
+        && held.default_workflow_permissions != Some(crate::config::WorkflowPermissions::Write)
+        || desired.can_approve_pull_request_reviews == Some(true)
+            && held.can_approve_pull_request_reviews != Some(true)
+}
+
+fn requests_workflow_authority(policy: &WorkflowSettings) -> bool {
+    policy.default_workflow_permissions == Some(crate::config::WorkflowPermissions::Write)
+        || policy.can_approve_pull_request_reviews == Some(true)
+}
+
+fn retains_workflow_authority(file: &Config) -> bool {
+    file.repos
+        .iter()
+        .filter_map(|repo| repo.actions.as_ref())
+        .any(requests_workflow_authority)
+}
+
+fn verify_transfer_workflow_scope(
+    config: &Config,
+    repo: &Repo,
+    configured: &std::collections::BTreeMap<u64, usize>,
+) -> AppResult<()> {
+    if config.repos.iter().enumerate().any(|(index, candidate)| {
+        candidate.settings.contains_key("new_owner")
+            && !configured.values().any(|known| *known == index)
+    }) {
+        return Err(AppError::Config(format!("Repo {}: workflow-token permission increases cannot run with unresolved transfer identities; resolve, create, or transfer those repositories in a separate sync", repo.name)));
+    }
+    if repo.settings.contains_key("new_owner") {
+        return Err(AppError::Config(format!("Repo {}: transfer and workflow-token permission increases require separate syncs against freshly verified owners", repo.name)));
+    }
+    Ok(())
+}
+
 pub(super) fn has_actions_settings(repo: &Repo) -> bool {
     ACTIONS_SETTING_FIELDS
         .iter()
@@ -917,6 +960,50 @@ impl GitHubClient {
         Ok(())
     }
 
+    fn publication_identity<'a>(
+        &self,
+        requested: &str,
+        detail: &'a RepoSettings,
+    ) -> AppResult<(u64, &'a str)> {
+        let id = detail
+            .get("id")
+            .and_then(|v| v.as_u64())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                AppError::GitHubApi(format!(
+                    "Repo {requested}: publication metadata has no positive repository ID"
+                ))
+            })?;
+        let name = detail
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|name| {
+                !name.is_empty()
+                    && *name != "."
+                    && *name != ".."
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+            })
+            .ok_or_else(|| {
+                AppError::GitHubApi(format!(
+                    "Repo {requested}: publication metadata has no literal canonical name"
+                ))
+            })?;
+        if !detail
+            .get("full_name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|full| full.eq_ignore_ascii_case(&format!("{}/{name}", self.org)))
+        {
+            return Err(AppError::GitHubApi(format!(
+                "Repo {requested}: publication metadata does not verify ownership by {}",
+                self.org
+            )));
+        }
+        self.verify_repository_detail_identity(name, Some(id), detail)?;
+        Ok((id, name))
+    }
+
     async fn configured_repository_ids(
         &self,
         config: &Config,
@@ -1530,32 +1617,7 @@ impl GitHubClient {
                             repo.name
                         )));
                     }
-                    let name = state.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-                        AppError::GitHubApi(format!("Repo {} has no canonical name", repo.name))
-                    })?;
-                    let id = state
-                        .get("id")
-                        .and_then(|v| v.as_u64())
-                        .filter(|id| *id > 0)
-                        .ok_or_else(|| {
-                            AppError::GitHubApi(format!(
-                                "Repo {}: publication metadata has no positive repository ID",
-                                repo.name
-                            ))
-                        })?;
-                    if !state
-                        .get("full_name")
-                        .and_then(|value| value.as_str())
-                        .is_some_and(|full| {
-                            full.eq_ignore_ascii_case(&format!("{}/{name}", self.org))
-                        })
-                    {
-                        return Err(AppError::GitHubApi(format!(
-                            "Repo {}: publication metadata does not verify ownership by {}",
-                            repo.name, self.org
-                        )));
-                    }
-                    self.verify_repository_detail_identity(name, Some(id), &state).map_err(|error| AppError::GitHubApi(format!("Repo {}: publication metadata does not verify identity or ownership by {}: {error}", repo.name, self.org)))?;
+                    let (id, name) = self.publication_identity(&repo.name, &state)?;
                     if !inventory.is_empty() {
                         verified_inventory_identity(&inventory, name, id)?;
                     }
@@ -1623,7 +1685,13 @@ impl GitHubClient {
                         _ => return Err(AppError::Config(format!("Repo {} is missing or inaccessible: an explicit supported creation visibility (public, private, or internal) is required before planning its visibility transition", repo.name))),
                     }
                 }
-                Ok(_) => {}
+                Ok(state) => {
+                    let (id, name) = self.publication_identity(&repo.name, &state)?;
+                    if !inventory.is_empty() {
+                        verified_inventory_identity(&inventory, name, id)?;
+                    }
+                    remember_observation(&mut observed, id, &repo.name, name, (None, None), None)?;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -2009,24 +2077,11 @@ impl GitHubClient {
                                         && desired.can_approve_pull_request_reviews == Some(false))
                             },
                         );
-                    let increases_permissions = desired.default_workflow_permissions
-                        == Some(crate::config::WorkflowPermissions::Write)
-                        && held.default_workflow_permissions
-                            != Some(crate::config::WorkflowPermissions::Write)
-                        || desired.can_approve_pull_request_reviews == Some(true)
-                            && held.can_approve_pull_request_reviews != Some(true);
-                    // A 404 cannot prove a transfer row is absent or independent
-                    // of this repository. Resolve that identity in a separate sync.
-                    if increases_permissions && config.repos.iter().enumerate().any(|(index, candidate)| {
-                        candidate.settings.contains_key("new_owner")
-                            && !configured.values().any(|configured_index| *configured_index == index)
-                    }) {
-                        return Err(AppError::Config(format!("Repo {}: workflow-token permission increases cannot run with unresolved transfer identities; resolve, create, or transfer those repositories in a separate sync", repo.name)));
-                    }
-                    // Transfers complete asynchronously and invalidate the source-owner
-                    // evidence used by a workflow PUT deferred until after settings.
-                    if increases_permissions && repo.settings.contains_key("new_owner") {
-                        return Err(AppError::Config(format!("Repo {}: transfer and workflow-token permission increases require separate syncs against freshly verified owners", repo.name)));
+                    let increases_permissions = workflow_permissions_increase(desired, &held);
+                    // Transfers invalidate source-owner evidence; unresolved rows
+                    // cannot prove that another declaration is independent either.
+                    if increases_permissions {
+                        verify_transfer_workflow_scope(config, repo, &configured)?;
                     }
                     consistent_visibility(
                         &repo.name,
@@ -2282,11 +2337,12 @@ impl GitHubClient {
         file: Option<&Config>,
         unread: &mut Vec<String>,
         supplied_inventory: Option<&[AdmissionRepo]>,
-    ) -> AppResult<std::collections::BTreeMap<u64, RepositoryObservation>> {
+    ) -> AppResult<ImportedActionsPolicy> {
         let Some(file) = file else {
-            return Ok(std::collections::BTreeMap::new());
+            return Ok(ImportedActionsPolicy::default());
         };
         let mut observed = std::collections::BTreeMap::new();
+        let mut workflows = std::collections::BTreeMap::new();
         if let Some(declared) = &file.actions {
             if let Some(actions) = config.actions.as_mut() {
                 if declared.approval_policy.is_some() {
@@ -2452,6 +2508,7 @@ impl GitHubClient {
             {
                 repo.actions = Some(match self.workflow_settings(&repo.name).await {
                     Ok(mut settings) => {
+                        workflows.insert(repo.name.to_ascii_lowercase(), settings.clone());
                         if declared.default_workflow_permissions.is_none() {
                             settings.default_workflow_permissions = None;
                         }
@@ -2468,7 +2525,10 @@ impl GitHubClient {
                 });
             }
         }
-        Ok(observed)
+        Ok(ImportedActionsPolicy {
+            repositories: observed,
+            workflows,
+        })
     }
 
     /// Follow authenticated repository redirects before preserving missing intent.
@@ -2498,6 +2558,7 @@ impl GitHubClient {
             .iter()
             .filter(|r| {
                 r.actions.as_ref().is_some_and(|a| a.is_managed())
+                    || r.settings.contains_key("new_owner") && retains_workflow_authority(&file)
                     || has_policy_dependency(&file, r)
                     || fork_scope
                         && r.settings.get("archived").and_then(|v| v.as_bool()) == Some(false)
@@ -2652,6 +2713,64 @@ impl GitHubClient {
                 .retain(|name| selected.insert(name.to_ascii_lowercase()));
         }
         Ok(Some(file))
+    }
+}
+
+impl GitHubClient {
+    /// Export must not erase a transfer that constrains retained workflow intent.
+    /// This checks only identity and workflow evidence, without mutation preflight.
+    pub(super) async fn verify_export_transfer_scope(
+        &self,
+        file: Option<&Config>,
+        identities: &std::collections::BTreeMap<String, ImportedRepositoryObservation>,
+        workflows: &std::collections::BTreeMap<String, WorkflowSettings>,
+    ) -> AppResult<()> {
+        let Some(file) = file.filter(|file| {
+            retains_workflow_authority(file)
+                && file
+                    .repos
+                    .iter()
+                    .any(|r| r.settings.contains_key("new_owner"))
+        }) else {
+            return Ok(());
+        };
+        let mut configured = std::collections::BTreeMap::new();
+        for (index, repo) in file.repos.iter().enumerate() {
+            if let Some(id) = identities
+                .get(&repo.name.to_ascii_lowercase())
+                .and_then(|known| known.id)
+                .filter(|id| *id > 0)
+            {
+                if configured.insert(id, index).is_some() {
+                    return Err(AppError::Config("Multiple repository declarations resolve to the same canonical identity; reconcile their policy before exporting".into()));
+                }
+            }
+        }
+        for (index, repo) in file.repos.iter().enumerate() {
+            let Some(desired) = repo
+                .actions
+                .as_ref()
+                .filter(|policy| requests_workflow_authority(policy))
+            else {
+                continue;
+            };
+            if !configured.values().any(|known| *known == index) {
+                return Err(AppError::GitHubApi(format!("Repo {}: cannot verify workflow repository identity before removing transfer intent from export; original file retained", repo.name)));
+            }
+            if let Err(conflict) = verify_transfer_workflow_scope(file, repo, &configured) {
+                let fetched;
+                let held = if let Some(held) = workflows.get(&repo.name.to_ascii_lowercase()) {
+                    held
+                } else {
+                    fetched = self.workflow_settings(&repo.name).await.map_err(|_| AppError::GitHubApi(format!("Repo {}: cannot verify workflow defaults before removing transfer intent from export; original file retained", repo.name)))?;
+                    &fetched
+                };
+                if workflow_permissions_increase(desired, held) {
+                    return Err(conflict);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -4232,6 +4351,325 @@ mod review_regressions {
             );
         }
         mocks
+    }
+
+    #[tokio::test]
+    async fn transfer_only_export_does_not_resolve_unmanaged_aliases() {
+        for workflow in ["", "  actions: {}\n"] {
+            let mut server = mockito::Server::new_async().await;
+            let _fixture = export_fixture(&mut server, "r").await;
+            let alias = server
+                .mock("GET", "/repos/o/old")
+                .with_body(
+                    json!({"id":99,"name":"elsewhere","full_name":"destination/elsewhere"})
+                        .to_string(),
+                )
+                .expect(0)
+                .create_async()
+                .await;
+            let saved = file(&format!(
+                "org: o\nrepos:\n- name: old\n  settings: {{new_owner: destination}}\n{workflow}"
+            ));
+            client(&server)
+                .generate_config_and_write(saved.path().to_str().expect("path"), false)
+                .await
+                .expect("ordinary transfer-only export retains existing read scope");
+            alias.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn export_refuses_unresolved_workflow_identity_with_transfers() {
+        for status in [403, 404] {
+            let mut server = mockito::Server::new_async().await;
+            let _fixture = export_fixture(&mut server, "r").await;
+            let identity = server
+                .mock("GET", "/repos/o/old")
+                .with_status(status)
+                .with_body("{}")
+                .expect(1)
+                .create_async()
+                .await;
+            let text = "org: o\nrepos:\n- name: r\n  settings: {new_owner: destination}\n- name: old\n  actions: {default_workflow_permissions: write}\n";
+            let saved = file(text);
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect_err("unverified workflow identity cannot prove independence");
+            assert_eq!(
+                std::fs::read_to_string(path).expect("original retained"),
+                text
+            );
+            identity.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn export_cannot_launder_transfer_workflow_conflicts() {
+        for legacy in [false, true] {
+            for alias in [false, true] {
+                for dry_run in [false, true] {
+                    for (held, wanted, refused) in [
+                        (json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), "default_workflow_permissions: write", true),
+                        (json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}), "can_approve_pull_request_reviews: true", true),
+                        (json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}), "default_workflow_permissions: write, can_approve_pull_request_reviews: true", false),
+                        (json!({"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}), "default_workflow_permissions: read, can_approve_pull_request_reviews: false", false),
+                    ] {
+                        let mut server = mockito::Server::new_async().await;
+                        let fixture = export_fixture(&mut server, "r").await;
+                        fixture[7].remove_async().await;
+                        let workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", held).await;
+                        let alias_read = if alias { Some(get(&mut server, "/repos/o/old", json!({"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false})).await) } else { None };
+                        let name = if alias { "old" } else { "r" };
+                        let text = if legacy {
+                            format!("org: o\nrepos:\n- name: {name}\n  settings: {{new_owner: destination, {wanted}}}\n")
+                        } else {
+                            format!("org: o\nrepos:\n- name: {name}\n  settings: {{new_owner: destination}}\n  actions: {{{wanted}}}\n")
+                        };
+                        let saved = file(&text);
+                        let path = saved.path().to_str().expect("path");
+                        let mut forbidden = Vec::new();
+                        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                            forbidden.push(server.mock(method, mockito::Matcher::Any).expect(0).create_async().await);
+                        }
+                        let result = client(&server).generate_config_and_write(path, dry_run).await;
+                        if refused {
+                            assert!(result.expect_err("transfer conflict must survive export").to_string().contains("transfer"));
+                            assert_eq!(std::fs::read_to_string(path).expect("unchanged"), text);
+                        } else {
+                            result.expect("verified no-op or reduction remains exportable");
+                            if !dry_run {
+                                let exported = Config::from_file_with_defaults(path, None).expect("reload export");
+                                assert_eq!(exported.repos[0].name, "r");
+                                assert_eq!(exported.repos[0].actions, Config::from_yaml_str(&text, "before").expect("original").repos[0].actions);
+                            }
+                        }
+                        for mock in forbidden { mock.assert_async().await; }
+                        drop((fixture, workflow, alias_read));
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn export_does_not_use_retained_policy_as_live_workflow_evidence() {
+        for status in [403, 404, 200] {
+            let mut server = mockito::Server::new_async().await;
+            let fixture = export_fixture(&mut server, "r").await;
+            fixture[7].remove_async().await;
+            let _workflow = server
+                .mock("GET", "/repos/o/r/actions/permissions/workflow")
+                .with_status(status)
+                .with_body("{}")
+                .create_async()
+                .await;
+            let text = "org: o\nrepos:\n- name: r\n  settings: {new_owner: destination}\n  actions: {default_workflow_permissions: write}\n";
+            let saved = file(text);
+            let path = saved.path().to_str().expect("path");
+            let error = client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect_err("unread evidence")
+                .to_string();
+            assert!(error.contains("cannot verify workflow defaults"), "{error}");
+            assert_eq!(
+                std::fs::read_to_string(path).expect("original retained"),
+                text
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn export_checks_transfer_aliases_and_preserves_independent_scope() {
+        for missing in [false, true] {
+            for reverse in [false, true] {
+                let mut server = mockito::Server::new_async().await;
+                let _fixture = export_fixture(&mut server, "r").await;
+                let _workflow = get(&mut server, "/repos/o/r/actions/permissions/workflow", json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false})).await;
+                let _transfer = server
+                    .mock("GET", "/repos/o/transfer")
+                    .with_status(if missing { 404 } else { 200 })
+                    .with_body(
+                        json!({"id":7,"name":"r","full_name":"o/r","private":false}).to_string(),
+                    )
+                    .create_async()
+                    .await;
+                let transfer = "- name: transfer\n  settings: {new_owner: destination}\n";
+                let workflow = "- name: r\n  actions: {default_workflow_permissions: write}\n";
+                let text = format!(
+                    "org: o\nrepos:\n{}{}",
+                    if reverse { workflow } else { transfer },
+                    if reverse { transfer } else { workflow }
+                );
+                let saved = file(&text);
+                let path = saved.path().to_str().expect("path");
+                assert!(
+                    client(&server)
+                        .generate_config_and_write(path, false)
+                        .await
+                        .is_err(),
+                    "aliases or unresolved transfers cannot lose constraints"
+                );
+                assert_eq!(std::fs::read_to_string(path).expect("unchanged"), text);
+            }
+        }
+        // A proven distinct transfer imposes no ordering constraint on this workflow.
+        for workflow_unread in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let fixture = export_fixture(&mut server, "r").await;
+            fixture[2].remove_async().await;
+            let _unread = if workflow_unread {
+                fixture[7].remove_async().await;
+                Some(
+                    server
+                        .mock("GET", "/repos/o/r/actions/permissions/workflow")
+                        .with_status(403)
+                        .with_body("{}")
+                        .expect(1)
+                        .create_async()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let inventory = get(&mut server, "/orgs/o/repos?per_page=100", json!([
+            {"id":7,"name":"r","full_name":"o/r","private":false,"visibility":"public","archived":false},
+            {"id":8,"name":"transfer","full_name":"o/transfer","private":false,"visibility":"public","archived":false}
+        ])).await;
+            let _transfer = get(&mut server, "/repos/o/transfer", json!({"id":8,"name":"transfer","full_name":"o/transfer","private":false,"visibility":"public","archived":false})).await;
+            let _hooks = get(
+                &mut server,
+                "/repos/o/transfer/hooks?per_page=100",
+                json!([]),
+            )
+            .await;
+            let _rulesets = get(
+                &mut server,
+                "/repos/o/transfer/rulesets?includes_parents=false&per_page=100",
+                json!([]),
+            )
+            .await;
+            let saved = file("org: o\nrepos:\n- name: transfer\n  settings: {new_owner: destination}\n- name: r\n  actions: {default_workflow_permissions: write}\n");
+            let path = saved.path().to_str().expect("path");
+            client(&server)
+                .generate_config_and_write(path, false)
+                .await
+                .expect("independent verified transfer");
+            assert_eq!(
+                Config::from_file_with_defaults(path, None)
+                    .expect("reload")
+                    .repos
+                    .iter()
+                    .find(|r| r.name == "r")
+                    .expect("repo")
+                    .actions
+                    .as_ref()
+                    .expect("policy")
+                    .default_workflow_permissions,
+                Some(crate::config::WorkflowPermissions::Write)
+            );
+            inventory.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn public_creation_existence_requires_complete_identity_without_extra_scope() {
+        let valid = json!({"id":7,"name":"canonical","full_name":"O/CANONICAL"});
+        let mut cases = vec![json!({})];
+        for key in ["id", "name", "full_name"] {
+            let mut absent = valid.clone();
+            absent.as_object_mut().expect("map").remove(key);
+            cases.push(absent);
+            for value in [json!(null), json!(false), json!([]), json!({})] {
+                let mut malformed = valid.clone();
+                malformed[key] = value;
+                cases.push(malformed);
+            }
+        }
+        for (key, value) in [
+            ("id", json!(0)),
+            ("id", json!(-1)),
+            ("id", json!("7")),
+            ("name", json!("")),
+            ("name", json!(".")),
+            ("name", json!("owner/repo")),
+            ("full_name", json!("foreign/canonical")),
+            ("full_name", json!("o/other")),
+        ] {
+            let mut malformed = valid.clone();
+            malformed[key] = value;
+            cases.push(malformed);
+        }
+        for state in cases {
+            for operation in ["plan", "security", "sync-preview", "sync-apply"] {
+                let mut server = mockito::Server::new_async().await;
+                let metadata = server
+                    .mock("GET", "/repos/o/old")
+                    .with_body(state.to_string())
+                    .expect(1)
+                    .create_async()
+                    .await;
+                let mut forbidden = Vec::new();
+                for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                    forbidden.push(
+                        server
+                            .mock(method, mockito::Matcher::Any)
+                            .expect(0)
+                            .create_async()
+                            .await,
+                    );
+                }
+                let text = "org: o\nrepos:\n- name: old\n  visibility: public\n";
+                let saved = file(text);
+                let path = saved.path().to_str().expect("path");
+                let parsed = Config::from_yaml_str(text, "creation").expect("config");
+                let mut api = client(&server);
+                let result = match operation {
+                    "plan" => api.plan_actions_policy(&parsed).await.map(|_| ()),
+                    "security" => api.diff_security(path).await.map(|_| ()),
+                    "sync-preview" => api.sync(path, true).await,
+                    _ => api.sync(path, false).await,
+                };
+                assert!(
+                    result.is_err(),
+                    "{state}/{operation}: incomplete metadata accepted"
+                );
+                metadata.assert_async().await;
+                for mock in forbidden {
+                    mock.assert_async().await;
+                }
+            }
+        }
+        // Complete redirected identity proves existence, without privacy/archive or runner-admin reads.
+        let mut server = mockito::Server::new_async().await;
+        let metadata = server
+            .mock("GET", "/repos/o/old")
+            .with_body(valid.to_string())
+            .expect(2)
+            .create_async()
+            .await;
+        let extra = server
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .create_async()
+            .await;
+        let saved = file("org: o\nrepos:\n- name: old\n  visibility: public\n");
+        let parsed = Config::from_file_with_defaults(saved.path().to_str().expect("path"), None)
+            .expect("config");
+        assert!(client(&server)
+            .plan_actions_policy(&parsed)
+            .await
+            .expect("complete alias")
+            .0
+            .is_empty());
+        assert!(!client(&server)
+            .diff_security(saved.path().to_str().expect("path"))
+            .await
+            .expect("existing alias"));
+        metadata.assert_async().await;
+        extra.assert_async().await;
     }
 
     #[tokio::test]

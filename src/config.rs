@@ -382,6 +382,33 @@ fn config_type_error_context(path: &serde_path_to_error::Path) -> Option<String>
     use serde_path_to_error::Segment;
     let mut segments = path.iter();
     let prefix = match segments.next()? {
+        Segment::Map { key } if key == "runner_groups" => {
+            let Some(Segment::Seq { index }) = segments.next() else {
+                return Some(
+                    "runner_groups: expected a sequence of runner-group policy mappings".into(),
+                );
+            };
+            let prefix = format!("runner_groups[{index}]");
+            return Some(match segments.next() {
+                Some(Segment::Map { key })
+                    if matches!(
+                        key.as_str(),
+                        "allows_public_repositories" | "restricted_to_workflows"
+                    ) =>
+                {
+                    format!("{prefix}.{key}: expected true or false")
+                }
+                Some(Segment::Map { key }) if key == "selected_workflows" => format!(
+                    "{prefix}.selected_workflows: expected a sequence of workflow selector strings"
+                ),
+                Some(Segment::Map { key }) if key == "name" => {
+                    format!("{prefix}.name: expected a string")
+                }
+                _ => format!(
+                    "{prefix}: expected a runner-group policy mapping with correctly typed fields"
+                ),
+            });
+        }
         Segment::Map { key } if key == "actions" => "actions".to_string(),
         Segment::Map { key } if key == "repos" => {
             let Segment::Seq { index } = segments.next()? else {
@@ -439,6 +466,9 @@ impl Config {
                 })
             })?;
         for (index, repo) in config.repos.iter_mut().enumerate() {
+            if repo.actions.is_some() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
+                return Err(crate::error::AppError::Config(format!("{main_path}: repos[{index}]: do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions")));
+            }
             if repo.actions.as_ref().is_some_and(|a| !a.is_managed()) { repo.actions = None; }
             if repo.actions.is_none() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 let fields: BTreeMap<_, _> = ["default_workflow_permissions", "can_approve_pull_request_reviews"].into_iter().filter_map(|key| repo.settings.remove(key).map(|value| (key.to_string(), value))).collect();
@@ -465,18 +495,15 @@ impl Config {
                 // Refuse nonliteral targets too: GitHub can normalize them into
                 // another configured name before applying later settings.
                 let target = rename.as_str().filter(|name| !name.is_empty() && *name != "." && *name != ".." && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
-                    .ok_or_else(|| crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target settings.name must be a literal repository name without an owner or path", repo.name)))?;
-                if config.repos.iter().enumerate().any(|(j, r)| j != i && r.name.eq_ignore_ascii_case(target)) {
-                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target `{target}` is also configured as a repository; perform the rename and subsequent operations in separate syncs", repo.name)));
+                    .ok_or_else(|| crate::error::AppError::Config(format!("{main_path}: repos[{i}].settings.name: rename target must be a literal repository name without an owner or path")))?;
+                if let Some((j, _)) = config.repos.iter().enumerate().find(|(j, r)| *j != i && r.name.eq_ignore_ascii_case(target)) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}].settings.name: rename target is also configured at repos[{j}]; perform the rename and subsequent operations in separate syncs")));
                 }
-                if config.repos.iter().take(i).any(|r| r.settings.get("name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case(target))) {
-                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): rename target `{target}` is shared by multiple repositories; perform renames in separate syncs", repo.name)));
+                if let Some((j, _)) = config.repos.iter().enumerate().take(i).find(|(_, r)| r.settings.get("name").and_then(Value::as_str).is_some_and(|name| name.eq_ignore_ascii_case(target))) {
+                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}].settings.name: rename target is shared with repos[{j}].settings.name; perform renames in separate syncs")));
                 }
             }
             if let Some(actions) = &repo.actions {
-                if ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|k| repo.settings.contains_key(*k)) {
-                    return Err(crate::error::AppError::Config(format!("{main_path}: repos[{i}] (repo {}): do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions", repo.name)));
-                }
                 if let Some(org) = &config.actions {
                     if (org.default_workflow_permissions == WorkflowPermissions::Read && actions.default_workflow_permissions == Some(WorkflowPermissions::Write))
                         || (!org.can_approve_pull_request_reviews && actions.can_approve_pull_request_reviews == Some(true)) {
@@ -1143,5 +1170,117 @@ mod policy_conflict_tests {
         }
         let text = "org: o\nactions: {default_workflow_permissions: read, can_approve_pull_request_reviews: false}\nrepos:\n- name: r\n  actions: {default_workflow_permissions: write}\n";
         assert!(Config::from_yaml_str(text, "test").expect_err("too broad").to_string().contains("broader"));
+    }
+}
+
+#[cfg(test)]
+mod boundary_regression_tests {
+    use super::*;
+
+    #[test]
+    fn empty_actions_cannot_hide_mixed_legacy_policy() {
+        for actions in [
+            "{}",
+            "{default_workflow_permissions: null}",
+            "{can_approve_pull_request_reviews: null}",
+            "{default_workflow_permissions: read}",
+        ] {
+            for legacy in [
+                "default_workflow_permissions: write",
+                "can_approve_pull_request_reviews: true",
+                "default_workflow_permissions: null",
+            ] {
+                let yaml = format!(
+                    "org: o\nrepos: [{{name: r, actions: {actions}, settings: {{{legacy}}}}}]\n"
+                );
+                let error = Config::from_yaml_str(&yaml, "mixed")
+                    .expect_err("mixed policy")
+                    .to_string();
+                assert!(
+                    error.contains("repos[0]: do not mix actions with legacy"),
+                    "{error}"
+                );
+            }
+        }
+        for actions in ["{}", "{default_workflow_permissions: null}", "null"] {
+            let yaml = format!("org: o\nrepos: [{{name: r, actions: {actions}}}]\n");
+            assert!(Config::from_yaml_str(&yaml, "empty")
+                .expect("empty policy")
+                .repos[0]
+                .actions
+                .is_none());
+        }
+        for prefix in ["", "actions: null,"] {
+            let yaml = format!("org: o\nrepos: [{{name: r, {prefix} settings: {{default_workflow_permissions: write, can_approve_pull_request_reviews: true}}}}]\n");
+            let parsed = Config::from_yaml_str(&yaml, "legacy").expect("legacy-only policy");
+            assert_eq!(
+                parsed.repos[0]
+                    .actions
+                    .as_ref()
+                    .expect("promoted")
+                    .default_workflow_permissions,
+                Some(WorkflowPermissions::Write)
+            );
+        }
+    }
+
+    #[test]
+    fn rename_refusals_use_only_field_and_row_context() {
+        const OPAQUE: &str = "SYNTHETIC_RENAME_SECRET";
+        for reverse in [false, true] {
+            for case in [OPAQUE.to_string(), OPAQUE.to_ascii_lowercase()] {
+                let mut rows = [
+                    format!("- name: first\n  settings: {{name: {case}}}\n"),
+                    format!("- name: {OPAQUE}\n"),
+                ];
+                if reverse {
+                    rows.reverse();
+                }
+                let error = Config::from_yaml_str(
+                    &format!("org: o\nrepos:\n{}{}", rows[0], rows[1]),
+                    "rename",
+                )
+                .expect_err("collision")
+                .to_string();
+                assert!(
+                    error.contains("settings.name")
+                        && error.contains("repos[0]")
+                        && error.contains("repos[1]")
+                        && error.contains("also configured"),
+                    "{error}"
+                );
+                assert!(!error
+                    .to_ascii_lowercase()
+                    .contains(&OPAQUE.to_ascii_lowercase()));
+                let yaml = format!("org: o\nrepos:\n- name: first\n  settings: {{name: {case}}}\n- name: second\n  settings: {{name: {OPAQUE}}}\n");
+                let error = Config::from_yaml_str(&yaml, "rename")
+                    .expect_err("shared target")
+                    .to_string();
+                assert!(
+                    error.contains("repos[1].settings.name")
+                        && error.contains("repos[0].settings.name")
+                        && error.contains("shared"),
+                    "{error}"
+                );
+                assert!(!error
+                    .to_ascii_lowercase()
+                    .contains(&OPAQUE.to_ascii_lowercase()));
+            }
+        }
+        for target in ["First", OPAQUE] {
+            Config::from_yaml_str(
+                &format!("org: o\nrepos: [{{name: first, settings: {{name: {target}}}}}]\n"),
+                "valid rename",
+            )
+            .expect("standalone or case-only rename");
+        }
+        let error = Config::from_yaml_str(
+            &format!("org: o\nrepos: [{{name: first, settings: {{name: 'owner/{OPAQUE}'}}}}]\n"),
+            "invalid rename",
+        )
+        .expect_err("nonliteral")
+        .to_string();
+        assert!(error.contains("repos[0].settings.name"));
+        assert!(!error.contains(OPAQUE));
     }
 }
