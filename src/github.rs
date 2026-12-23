@@ -11,6 +11,8 @@
 
 #[path = "github_actions.rs"]
 mod actions;
+#[path = "github_release.rs"]
+mod release;
 
 use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
@@ -1280,6 +1282,10 @@ impl GitHubClient {
              for repo in &repos {
                  yaml_content.push_str(&format!("- name: {}\n", serde_yaml::to_string(&repo.name)?.trim()));
 
+                 if let Some(policy) = &repo.release_protection {
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("release_protection", policy)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
+                 }
                  if let Some(settings) = &repo.actions {
                      let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
                      for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
@@ -1411,6 +1417,11 @@ impl GitHubClient {
                 .map_err(|_| AppError::GitHubApi(format!("Invalid admission inventory from {repo_url}")))?)
         } else {None};
 
+        // Imports run with their own inventory. Never copy a release pin onto
+        // a replacement ID, canonical spelling or conflicting visibility.
+        if let Some(source) = file {
+            release::check_release_inventory(source, &repo_json)?;
+        }
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
             if repo.get("private").is_some_and(|v| v.as_bool().is_none())
@@ -1422,12 +1433,17 @@ impl GitHubClient {
             actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
             let inventory_archive = repo.get("archived").map(|value| value.as_bool().ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed inventory archive state")))).transpose()?;
+            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
+            let release = in_file.and_then(|r| r.release_protection.as_ref());
             let mut detail_evidence = (None, None);
             let mut detail_archive = None;
             let mut detail_id = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
                     self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+                    if let Some(policy) = release {
+                        release::verify_detail(self, &name, policy, &full_settings)?;
+                    }
                     detail_archive = archived(&full_settings, &name)?;
                     detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
                     let evidence = actions::detail_visibility(&name, &full_settings)?;
@@ -1479,7 +1495,12 @@ impl GitHubClient {
                 )?;
             }
             repository_observations.insert(name.to_ascii_lowercase(), actions::ImportedRepositoryObservation { id: imported_id, archived: archive, private: visibility.as_deref().map(|v| v != "public"), visibility: visibility.clone() });
-            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
+            if let Some(policy) = release {
+                if imported_id != Some(policy.repository_id) || detail_id != imported_id
+                    || archive != Some(false) || visibility.as_deref() != Some("private") {
+                    return Err(AppError::GitHubApi("Cannot confirm release repository identity during import".into()));
+                }
+            }
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
                 let observation = self.get_access_level(&name).await;
@@ -1561,6 +1582,7 @@ impl GitHubClient {
             };
 
             repos.push(Repo {
+                release_protection: in_file.and_then(|r| r.release_protection.clone()),
                 actions: None,
                 name,
                 settings,
@@ -1635,6 +1657,11 @@ impl GitHubClient {
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
+        self.sync_with_release_token(config_path, dry_run, None).await
+    }
+
+    /// Optionally use a narrower installation token for release controls.
+    pub async fn sync_with_release_token(&mut self, config_path: &str, dry_run: bool, token: Option<&std::ffi::OsStr>) -> AppResult<()> {
         let config = crate::config::Config::from_file_with_defaults(config_path, None)?;
         self.org = config.org.clone(); // Set org from config
         check_archived(&config)?;
@@ -1662,6 +1689,12 @@ impl GitHubClient {
             bypass_actors(&self.org, repo, &teams)?;
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
+        let release_client = if config.repos.iter().any(|r| r.release_protection.is_some()) {
+            release::release_token(token)?.map(|t| GitHubClient {
+                client: self.client.with_token(t), org: self.org.clone(), api_url: self.api_url.clone(),
+            })
+        } else { None };
+        release_client.as_ref().unwrap_or(self).sync_release(&config, dry_run).await?;
         let creation_admission = actions_plan.2.clone();
         let repository_observations = actions_plan.3.clone();
         let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
@@ -1783,10 +1816,15 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
+        let preflight = if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
+            self.plan_actions_policy(local_config).await?.3
+        } else { std::collections::BTreeMap::new() };
+        let release_drift = self.release_plan(local_config).await?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let UnfilteredConfig { config: github_config, mut unread, access_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+        let UnfilteredConfig { config: github_config, mut unread, access_observations, mut repository_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+        actions::merge_imported_repository_observations(&mut repository_observations, preflight)?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
@@ -1933,7 +1971,8 @@ impl GitHubClient {
             }
         }
 
-        if !has_diffs && unread.is_empty() && label_drift.is_empty() {
+        for change in &release_drift { println!("Release drift: would {}", change.describe()); }
+        if !has_diffs && unread.is_empty() && label_drift.is_empty() && release_drift.is_empty() {
             println!("No differences found between full GitHub org state and local config.");
         } else if has_diffs {
             println!("Differences found between full GitHub org state and local config:");
@@ -1953,7 +1992,7 @@ impl GitHubClient {
         if !unread.is_empty() {
             println!("Unresolved live state (unread settings or effective policy drift): {}", unread.join(", "));
         }
-        Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty())
+        Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty() || !release_drift.is_empty())
     }
 }
 
@@ -2534,6 +2573,35 @@ mod tests {
         let start = yaml.find(&format!("- name: {name}\n")).expect("repo in output");
         let rest = &yaml[start + 1..];
         &yaml[start..start + 1 + rest.find("\n- ").unwrap_or(rest.len())]
+    }
+
+    #[tokio::test]
+    async fn release_import_refuses_case_rename_or_replacement_and_keeps_original() {
+        for (name,id) in [("APP",42),("app",43)] {
+            let mut server = mockito::Server::new_async().await;
+            let repos = [(name, json!({"private":true,"visibility":"private","id":id,"owner":{"id":12}}))];
+            let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
+            let original = super::release::tests::CONFIG;
+            let file = write_file(original);
+            let path = file.path().to_str().unwrap();
+            let err = client(&server).generate_config_and_write(path, false).await.unwrap_err();
+            assert!(err.to_string().contains("release repository") || err.to_string().contains("Release repository") || err.to_string().contains("repository identity"),"{err}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(),original);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_from_org_preserves_declared_release_protection() {
+        let mut server = mockito::Server::new_async().await;
+        let repos = [("app", json!({"private":true,"visibility":"private","id":42,"owner":{"id":12}}))];
+        let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
+        let file = write_file(super::release::tests::CONFIG);
+        let path = file.path().to_str().unwrap();
+        client(&server).generate_config_and_write(path, false).await.unwrap();
+        let imported = Config::from_file_with_defaults(path, None).unwrap();
+        let policy = imported.repos[0].release_protection.as_ref().unwrap();
+        assert_eq!(policy.repository_id,42);
+        assert_eq!(policy.environments,["test","signing"]);
     }
 
     #[tokio::test]

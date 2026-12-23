@@ -19,12 +19,17 @@ pub(crate) struct GitHubHttp {
     client: Result<Client, reqwest::Error>,
     token: String,
     // Held through retries so another request cannot bypass a rate-limit cooldown.
-    last_write: Mutex<Option<Instant>>,
+    last_write: std::sync::Arc<Mutex<Option<Instant>>>,
 }
 
 impl GitHubHttp {
     pub(crate) fn new(token: &str) -> Self {
         Self::with_timeouts(token, CONNECT_TIMEOUT, REQUEST_TIMEOUT)
+    }
+
+    /// A scoped credential is still part of this operation's pacing and cooldown.
+    pub(crate) fn with_token(&self, token: &str) -> Self {
+        Self { last_write: self.last_write.clone(), ..Self::new(token) }
     }
 
     fn with_timeouts(token: &str, connect_timeout: Duration, request_timeout: Duration) -> Self {
@@ -36,7 +41,7 @@ impl GitHubHttp {
                 .timeout(request_timeout)
                 .build(),
             token: token.into(),
-            last_write: Mutex::new(None),
+            last_write: std::sync::Arc::new(Mutex::new(None)),
         }
     }
 
@@ -399,6 +404,17 @@ mod tests {
         assert!(requests[1].1.starts_with("GET /limited "));
         assert!(requests[2].1.starts_with("GET /other "));
         assert!(requests[1].0.duration_since(requests[0].0) >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn switching_credentials_preserves_the_write_interval() {
+        let (url, requests) = server(vec![(200, "", "{}"); 2]).await;
+        let client = GitHubHttp::new("regular");
+        let scoped = client.with_token("scoped");
+        scoped.request(Method::PUT, &url, "application/vnd.github+json", None).await.unwrap();
+        client.request(Method::PATCH, &url, "application/vnd.github+json", None).await.unwrap();
+        let requests = requests.await.unwrap();
+        assert!(requests[1].0.duration_since(requests[0].0) >= WRITE_INTERVAL);
     }
 
     #[tokio::test]
