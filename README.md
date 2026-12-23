@@ -518,7 +518,7 @@ Other verification requirements still apply, including team and user coverage.
 Unobservable default and per-repository branch protections block verified import.
 Verified imports also reject custom team roles, lost required checks, changed
 explicit application pins, inactive managed rulesets and broader bypass permissions,
-including new members of a declared bypass team. First adoption requires active
+including new members or unreviewed repository write grants for a bypass team. First adoption requires active
 standard checks and reviewed team rosters for every bypass. Team repository
 assignments must report an exact built-in role. Verified exports retain explicit
 default settings, including `archived: false` and `allow_auto_merge: false`. They leave undeclared
@@ -549,7 +549,7 @@ repos:
 
 Run `gh-config lock config.yaml` once with a token that can read the protected
 repositories. The command reads GitHub metadata and creates `config.lock.yaml`
-next to the config. A `.yaml` suffix becomes `.lock.yaml`, preserving extension case. For any
+next to the resolved config target. Symlinks share the target’s lock. A `.yaml` suffix becomes `.lock.yaml`, preserving extension case. For any
 other filename the CLI appends `.lock`, so `settings.yml` uses `settings.yml.lock`
 and `settings.yaml` uses `settings.lock.yaml`. Review the organization, owner ID and repository IDs against
 your existing trust policy and commit both files together. For example, the

@@ -2670,7 +2670,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_import_rejects_lost_checks_pins_and_wider_bypass() {
-        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","external","adopt-evaluate","match"] {
+        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","external","adopt-evaluate","write","new-write","approved-write","match"] {
             let mut server = mockito::Server::new_async().await;
             let mode = if case == "always" { "always" } else { "pull_request" };
             let team = if case == "new-team" { 8 } else { 7 };
@@ -2689,6 +2689,12 @@ mod tests {
             let rules = if case == "missing" { vec![] } else { vec![held] };
             let mut mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",json!({}))],
                 |_|json!([]), |_|Some(rules.clone())).await;
+            if matches!(case, "write" | "new-write" | "approved-write") {
+                mocks.remove(5).remove_async().await;
+                mocks.push(server.mock("GET","/orgs/o/teams/core/repos?per_page=100")
+                    .with_body(json!([{"name":"app","role_name":"write","permissions":{"pull":true,"push":true,"admin":false}}]).to_string())
+                    .create_async().await);
+            }
             if case == "roster" {
                 mocks.remove(4).remove_async().await;
                 mocks.push(server.mock("GET","/orgs/o/teams/core/members?per_page=100")
@@ -2696,6 +2702,8 @@ mod tests {
             }
             let yaml = "org: o\nteams: [{name: core, members: []}]\nrepos:\n- name: app\n  required_checks: [{context: A, app_id: 9}]\n  required_checks_bypass: [{team: core, mode: pull_request}]\n";
             let yaml = match case {
+                "write" => format!("{yaml}assignments: [{{repo: app, team: core, permission: pull}}]\n"),
+                "approved-write" => format!("{yaml}assignments: [{{repo: app, team: core, permission: push}}]\n"),
                 "external" => yaml.replace("teams: [{name: core, members: []}]\n",""),
                 "adopt-evaluate" => "org: o\nteams: [{name: core, members: []}]\nrepos: [{name: app}]\n".to_owned(),
                 _ => yaml.to_owned(),
@@ -2707,7 +2715,7 @@ mod tests {
             for mode in [ImportMode::Verified, ImportMode::PreserveMergeSettings] {
                 let diff = client.diff_with_mode(&source,mode).await;
                 let export = client.export_config(path,false,mode).await;
-                if case == "match" {
+                if matches!(case, "match" | "approved-write") {
                     diff.unwrap();
                     export.unwrap();
                     let output = Config::from_file_with_defaults(path,None).unwrap();

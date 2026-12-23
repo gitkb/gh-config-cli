@@ -29,13 +29,20 @@ fn checked_lock_path(path: &str) -> AppResult<PathBuf> {
             "Use a config path without trailing periods or spaces".into(),
         ));
     }
-    // An existing Windows file can also be opened via a DOS short name.
-    // Use the long name of the opened target for both lookup and creation.
-    #[cfg(windows)]
+    // Resolve Unix symlinks and Windows DOS names alike. A first export
+    // may not have a file yet, but a broken symlink is not a new config.
     match std::fs::canonicalize(path) {
         Ok(full) => return Ok(lock_path(full.to_str().ok_or_else(invalid)?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if Path::new(path).is_symlink() {
+                return Err(invalid());
+            }
+        }
+        Err(e) => {
+            return Err(AppError::Config(format!(
+                "Cannot resolve config {path}: {e}"
+            )))
+        }
     }
     Ok(lock_path(path))
 }
@@ -292,6 +299,35 @@ mod tests {
             assert!(checked_lock_path(alias).is_err());
             assert!(IdentityLock::load(alias).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_uses_the_target_lock_and_never_republishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.yaml");
+        let alias = dir.path().join("current.yml");
+        std::os::unix::fs::symlink("config.yaml", &alias).unwrap();
+        let path = alias.to_str().unwrap();
+        assert!(checked_lock_path(path).is_err());
+        fs::write(&target, input()).unwrap();
+        let lock = dir.path().join("config.lock.yaml");
+        fs::write(&lock, LOCK).unwrap();
+        let config = Config::from_file_with_defaults(path, None).unwrap();
+        assert_eq!(
+            config.repos[0]
+                .release_protection
+                .as_ref()
+                .unwrap()
+                .repository_id,
+            42
+        );
+        let error = GitHubClient::lock_release_identities("unused", path)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("already exists"));
+        assert!(!dir.path().join("current.yml.lock").exists());
+        assert_eq!(fs::read_to_string(lock).unwrap(), LOCK);
     }
 
     #[test]

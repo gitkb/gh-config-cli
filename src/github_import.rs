@@ -116,6 +116,33 @@ fn verify_required_checks(local: &Repo, live: &Repo) -> AppResult<()> {
     Ok(())
 }
 
+fn verify_bypass_grants(source: &Config, live: &Config) -> AppResult<()> {
+    let mut unreviewed = std::collections::BTreeSet::new();
+    let writes = |a: &Assignment| matches!(a.permission.as_str(), "push" | "maintain" | "admin");
+    for grant in live.assignments.iter().filter(|a| writes(a)) {
+        let matches = |a: &Assignment| {
+            grant.team.eq_ignore_ascii_case(&a.team) && grant.repo.eq_ignore_ascii_case(&a.repo)
+        };
+        let bypass = source.repos.iter().chain(&live.repos).any(|repo| {
+            repo.name.eq_ignore_ascii_case(&grant.repo)
+                && repo
+                    .required_checks_bypass
+                    .iter()
+                    .any(|b| b.team.eq_ignore_ascii_case(&grant.team))
+        });
+        if bypass && !source.assignments.iter().any(|a| matches(a) && writes(a)) {
+            unreviewed.insert(format!("{}/{}", grant.team, grant.repo));
+        }
+    }
+    if !unreviewed.is_empty() {
+        return Err(AppError::Config(format!(
+            "Unreviewed write access for bypass teams blocks import: {}",
+            unreviewed.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
+}
+
 fn built_in(permission: &str) -> bool {
     matches!(
         permission,
@@ -274,6 +301,7 @@ impl GitHubClient {
                 ));
             }
         }
+        verify_bypass_grants(source, &snapshot.config)?;
         for local in &source.repos {
             let live = snapshot
                 .config
