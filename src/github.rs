@@ -2061,6 +2061,9 @@ impl GitHubClient {
                 return Err(AppError::Config("Unresolved live state blocks import.".into()));
             }
         }
+        if for_import && !has_diffs && !label_drift.is_empty() {
+            return Err(AppError::Config("Only default labels differ. Run sync to reconcile them. Export retains declared labels.".into()));
+        }
         Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty() || !release_drift.is_empty())
     }
 }
@@ -3118,7 +3121,9 @@ mod tests {
         let missing = mock_labels(&mut server, "r", json!([])).await;
         assert!(client.diff(path).await.expect("diff"), "a missing default label is no difference");
         let input = Config::from_file_with_defaults(path, None).unwrap();
-        assert!(client.diff_for_import(&input).await.expect("verified label drift"));
+        for mode in [ImportMode::Verified, ImportMode::PreserveMergeSettings] {
+            assert!(client.diff_with_mode(&input, mode).await.unwrap_err().to_string().contains("Run sync"));
+        }
         missing.remove_async().await;
         let _present = mock_labels(&mut server, "r", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
             {"name": "needs review", "color": "fbca04", "description": null}, {"name": "bug", "color": "d73a4a", "description": null}])).await;

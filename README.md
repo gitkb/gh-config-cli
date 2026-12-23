@@ -496,7 +496,8 @@ repos:
 For automated imports use `gh-config diff config.yaml --for-import`. Exit 0
 means no change. Only exit 1 permits an import. Security or release drift,
 unresolved managed state and verification errors exit 2. Stop on any other
-failure. This mode checks the policies during the full diff. Follow exit 1
+failure. Label-only drift also exits 2. Use `sync` to reconcile labels because
+export retains the label declarations. This mode checks the policies during the full diff. Follow exit 1
 with `gh-config sync-from-org config.yaml --org OWNER --verified`. This
 rechecks the actual export snapshot before writing. Both commands require
 coverage of every configured repository and assignment target, plus matching declared
@@ -518,7 +519,10 @@ Other verification requirements still apply, including team and user coverage.
 Unobservable default and per-repository branch protections block verified import.
 Verified imports also reject custom team roles, lost required checks, changed
 explicit application pins, inactive managed rulesets and broader bypass permissions,
-including new members or unreviewed repository write grants for a bypass team. First adoption requires active
+including new members or write grants through overlapping teams. Organization
+owners must already have a reviewed admin role. Both snapshots must have unique
+users, team names and team/repository pairs, ignoring case.
+First adoption requires active
 standard checks and reviewed team rosters for every bypass. Team repository
 assignments must report an exact built-in role. Verified exports retain explicit
 default settings, including `archived: false` and `allow_auto_merge: false`. They leave undeclared

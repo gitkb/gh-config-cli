@@ -171,6 +171,30 @@ fn verify_bypass_grants(source: &Config, live: &Config) -> AppResult<()> {
     Ok(())
 }
 
+// Sync applies rows in order. A superseded grant is not prior approval.
+fn verify_unique_authority(cfg: &Config) -> AppResult<()> {
+    let mut users = HashSet::new();
+    let mut teams = HashSet::new();
+    let mut assignments = HashSet::new();
+    if cfg
+        .users
+        .iter()
+        .any(|u| !users.insert(u.login.to_ascii_lowercase()))
+        || cfg
+            .teams
+            .iter()
+            .any(|t| !teams.insert(t.name.to_ascii_lowercase()))
+        || cfg.assignments.iter().any(|a| {
+            !assignments.insert((a.team.to_ascii_lowercase(), a.repo.to_ascii_lowercase()))
+        })
+    {
+        return Err(AppError::Config(
+            "Duplicate user, team or assignment blocks verified import".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn verify_users(source: &Config, live: &Config) -> AppResult<()> {
     for user in &source.users {
         if !live
@@ -184,22 +208,21 @@ fn verify_users(source: &Config, live: &Config) -> AppResult<()> {
         }
     }
 
-    if source.repos.iter().any(|r| r.release_protection.is_some()) {
-        for user in &live.users {
-            if user.role == "member" {
-                continue;
-            }
-            if user.role != "admin"
-                || !source
-                    .users
-                    .iter()
-                    .any(|u| u.login.eq_ignore_ascii_case(&user.login) && u.role == "admin")
-            {
-                return Err(AppError::Config(format!(
-                    "Unreviewed organization role for {} blocks release-protected import",
-                    user.login
-                )));
-            }
+    // Owners can write across the organization, including through bypass teams.
+    for user in &live.users {
+        if user.role == "member" {
+            continue;
+        }
+        if user.role != "admin"
+            || !source
+                .users
+                .iter()
+                .any(|u| u.login.eq_ignore_ascii_case(&user.login) && u.role == "admin")
+        {
+            return Err(AppError::Config(format!(
+                "Unreviewed organization role for {} blocks verified import",
+                user.login
+            )));
         }
     }
     Ok(())
@@ -261,6 +284,7 @@ impl GitHubClient {
         source: &Config,
         mode: ImportMode,
     ) -> AppResult<UnfilteredConfig> {
+        verify_unique_authority(source)?;
         if !source.default_branch_protections.is_empty() {
             return Err(AppError::Config(
                 "Default branch protections cannot be verified for import".into(),
@@ -350,6 +374,7 @@ impl GitHubClient {
                 ));
             }
         }
+        verify_unique_authority(&snapshot.config)?;
         verify_users(source, &snapshot.config)?;
         // Assignment targets need not have a repos[] entry. A scoped token
         // can hide one from both inventories without returning an error.
@@ -464,6 +489,15 @@ repos:
         )
         .unwrap();
         let mut live = source.clone();
+        source.users.push(User {
+            login: "Alice".into(),
+            role: "member".into(),
+        });
+        live.users.push(User {
+            login: "alice".into(),
+            role: "admin".into(),
+        });
+        assert!(verify_users(&source, &live).is_err());
         live.assignments.push(Assignment {
             repo: "app".into(),
             team: "other".into(),
@@ -476,6 +510,18 @@ repos:
         assert!(verify_bypass_grants(&source, &live).is_err());
         live.teams[1].members = vec!["bob".into()];
         verify_bypass_grants(&source, &live).unwrap();
+    }
+
+    #[test]
+    fn conflicting_authority_is_never_prior_approval() {
+        for rows in [
+            "users: [{login: Alice, role: admin}, {login: alice, role: member}]",
+            "teams: [{name: core, members: [alice]}, {name: CORE, members: []}]",
+            "assignments: [{repo: app, team: core, permission: push}, {repo: APP, team: CORE, permission: pull}]",
+        ] {
+            let cfg: Config = serde_yaml::from_str(&format!("org: o\n{rows}")).unwrap();
+            assert!(verify_unique_authority(&cfg).is_err(), "{rows}");
+        }
     }
 
     #[test]
