@@ -1023,8 +1023,7 @@ impl GitHubClient {
                 || written_public(repo)?.is_some()
                 || has_actions_settings(repo)
                 || repo.settings.contains_key("new_owner")
-                || release_scope && (repo.release_protection.is_some()
-                    || ["name","use_default","include_claim_keys"].iter().any(|k| repo.settings.contains_key(*k)))
+                || release_scope // any otherwise unmanaged old name may alias a protected repository
                 || repo.visibility.as_deref().is_some_and(|v| v != "private")
             {
                 let state = match self.get_repo_settings(&repo.name).await {

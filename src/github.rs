@@ -1417,6 +1417,11 @@ impl GitHubClient {
                 .map_err(|_| AppError::GitHubApi(format!("Invalid admission inventory from {repo_url}")))?)
         } else {None};
 
+        // Imports run with their own inventory. Never copy a release pin onto
+        // a replacement ID, canonical spelling or conflicting visibility.
+        if let Some(source) = file {
+            release::check_import_inventory(source, &repo_json)?;
+        }
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
             if repo.get("private").is_some_and(|v| v.as_bool().is_none())
@@ -1428,12 +1433,17 @@ impl GitHubClient {
             actions::consistent_visibility(&name, repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str()))?;
             // Fetch *limited* settings relevant for generating a *manageable* config
             let inventory_archive = repo.get("archived").map(|value| value.as_bool().ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed inventory archive state")))).transpose()?;
+            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
+            let release = in_file.and_then(|r| r.release_protection.as_ref());
             let mut detail_evidence = (None, None);
             let mut detail_archive = None;
             let mut detail_id = None;
             let mut settings = match self.get_repo_settings(&name).await {
                 Ok(full_settings) => {
                     self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+                    if let Some(policy) = release {
+                        release::verify_detail(self, &name, policy, &full_settings)?;
+                    }
                     detail_archive = archived(&full_settings, &name)?;
                     detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
                     let evidence = actions::detail_visibility(&name, &full_settings)?;
@@ -1485,7 +1495,12 @@ impl GitHubClient {
                 )?;
             }
             repository_observations.insert(name.to_ascii_lowercase(), actions::ImportedRepositoryObservation { id: imported_id, archived: archive, private: visibility.as_deref().map(|v| v != "public"), visibility: visibility.clone() });
-            let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
+            if let Some(policy) = release {
+                if imported_id != Some(policy.repository_id) || detail_id != imported_id
+                    || archive != Some(false) || visibility.as_deref() != Some("private") {
+                    return Err(AppError::GitHubApi("Cannot confirm release repository identity during import".into()));
+                }
+            }
             // Public repos have no access level: their workflows are open to everyone.
             if repo["private"].as_bool() == Some(true) {
                 let observation = self.get_access_level(&name).await;
@@ -1675,7 +1690,9 @@ impl GitHubClient {
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
         let release_client = if config.repos.iter().any(|r| r.release_protection.is_some()) {
-            release::release_token(token)?.map(|t| GitHubClient::new(t, &self.org))
+            release::release_token(token)?.map(|t| GitHubClient {
+                client: self.client.with_token(t), org: self.org.clone(), api_url: self.api_url.clone(),
+            })
         } else { None };
         release_client.as_ref().unwrap_or(self).sync_release(&config, dry_run).await?;
         let creation_admission = actions_plan.2.clone();
@@ -2558,9 +2575,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn release_import_refuses_case_rename_or_replacement_and_keeps_original() {
+        for (name,id) in [("APP",42),("app",43)] {
+            let mut server = mockito::Server::new_async().await;
+            let repos = [(name, json!({"private":true,"visibility":"private","id":id,"owner":{"id":12}}))];
+            let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
+            let original = super::release::tests::CONFIG;
+            let file = write_file(original);
+            let path = file.path().to_str().unwrap();
+            let err = client(&server).generate_config_and_write(path, false).await.unwrap_err();
+            assert!(err.to_string().contains("release repository") || err.to_string().contains("Release repository") || err.to_string().contains("repository identity"),"{err}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(),original);
+        }
+    }
+
+    #[tokio::test]
     async fn sync_from_org_preserves_declared_release_protection() {
         let mut server = mockito::Server::new_async().await;
-        let repos = [("app", json!({"private":true,"visibility":"private","id":42}))];
+        let repos = [("app", json!({"private":true,"visibility":"private","id":42,"owner":{"id":12}}))];
         let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
         let file = write_file(super::release::tests::CONFIG);
         let path = file.path().to_str().unwrap();

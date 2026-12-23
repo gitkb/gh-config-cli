@@ -47,13 +47,81 @@ fn checked_list<'a>(data: &'a Value, key: &str) -> AppResult<&'a Vec<Value>> {
         })
 }
 
+pub(super) fn check_import_inventory(source: &Config, inventory: &[Value]) -> AppResult<()> {
+    for repo in &source.repos {
+        let Some(pin) = &repo.release_protection else {
+            continue;
+        };
+        let mut matches = inventory.iter().filter(|v| {
+            v["id"] == pin.repository_id
+                || v["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&repo.name))
+        });
+        let Some(row) = matches.next() else {
+            return Err(AppError::GitHubApi(
+                "Missing release repository in import inventory. Original declaration retained."
+                    .into(),
+            ));
+        };
+        if matches.next().is_some()
+            || row["name"] != repo.name
+            || row.get("id").is_some_and(|id| id != pin.repository_id)
+            || row
+                .get("full_name")
+                .is_some_and(|v| v != &format!("{}/{}", source.org, repo.name))
+            || row
+                .get("owner")
+                .is_some_and(|owner| owner["id"] != pin.owner_id)
+        {
+            return Err(AppError::GitHubApi(
+                "Release repository renamed or replaced. Review the migration before import."
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_detail(
+    client: &GitHubClient,
+    name: &str,
+    policy: &ReleaseProtection,
+    detail: &RepoSettings,
+) -> AppResult<()> {
+    client.verify_repository_detail_identity(name, Some(policy.repository_id), detail)?;
+    if detail.get("name").and_then(|v| v.as_str()) != Some(name)
+        || detail.get("full_name").and_then(|v| v.as_str())
+            != Some(format!("{}/{name}", client.org).as_str())
+        || detail
+            .get("owner")
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_u64())
+            != Some(policy.owner_id)
+        || detail.get("visibility").and_then(|v| v.as_str()) != Some("private")
+        || detail.get("private").and_then(|v| v.as_bool()) != Some(true)
+        || detail.get("archived").and_then(|v| v.as_bool()) != Some(false)
+    {
+        return Err(AppError::GitHubApi(
+            "Conflicting release repository identity, visibility or archive state".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn partial<T>(result: AppResult<T>, phase: &str) -> AppResult<T> {
+    result.inspect_err(|_| eprintln!("Release {phase} failed. Changes may be partial. Inspect live controls and the OIDC subject before retrying sync."))
+}
+
 impl GitHubClient {
     async fn release_read(&self, path: &str) -> AppResult<Value> {
-        Ok(self
-            .get(&format!("{}{path}", self.api_url))
-            .await?
-            .json()
-            .await?)
+        let response = self.get(&format!("{}{path}", self.api_url)).await?;
+        if next_page(response.headers())?.is_some() {
+            return Err(AppError::GitHubApi(
+                "Incomplete release inventory. Review pagination before syncing.".into(),
+            ));
+        }
+        Ok(response.json().await?)
     }
 
     pub(super) async fn release_plan(&self, config: &Config) -> AppResult<Vec<Change>> {
@@ -71,16 +139,8 @@ impl GitHubClient {
             let conflict = |what: &str| {
                 AppError::GitHubApi(format!("Repo {full}: review conflicting or unreadable {what} before syncing release protections"))
             };
-            let detail = self.release_read(&base).await?;
-            if detail["full_name"] != full
-                || detail["id"] != policy.repository_id
-                || detail["owner"]["id"] != policy.owner_id
-                || detail["visibility"] != "private"
-                || detail["private"] != true
-                || detail["archived"] != false
-            {
-                return Err(conflict("repository identity, visibility or archive state"));
-            }
+            let detail = self.get_repo_settings(&repo.name).await?;
+            verify_detail(self, &repo.name, policy, &detail)?;
             let path = format!("{base}/rulesets");
             let all: Vec<Value> = self
                 .get_all(&format!("{}{path}?per_page=100", self.api_url))
@@ -243,21 +303,32 @@ impl GitHubClient {
             return Ok(());
         }
         for change in controls {
-            self.write_release(change).await?;
+            partial(
+                self.write_release(change).await,
+                "control write before subject activation",
+            )?;
         }
         if !subjects.is_empty() {
             // A successful response alone cannot establish effective enforcement.
             // Do not activate any subject if prerequisites are missing or new
             // changes appeared after the initial plan.
-            let fresh = self.release_plan(config).await?;
+            let fresh = partial(
+                self.release_plan(config).await,
+                "prerequisite verification before subject activation",
+            )?;
             if fresh.iter().any(|change| !subjects.contains(change)) {
                 return Err(AppError::GitHubApi("Release prerequisites did not converge. Inspect partial changes before retrying. OIDC updates withheld.".into()));
             }
             for change in fresh {
-                self.write_release(change).await?;
+                partial(self.write_release(change).await, "OIDC subject write")?;
             }
         }
-        if !self.release_plan(config).await?.is_empty() {
+        if !partial(
+            self.release_plan(config).await,
+            "final verification after apply",
+        )?
+        .is_empty()
+        {
             return Err(AppError::GitHubApi(
                 "Release protections did not converge. Inspect the partial changes and rerun sync."
                     .into(),
@@ -308,6 +379,10 @@ repos:
             if conflict=="inventory" {json!([{"id":42,"name":"app","private":false,"visibility":"public","archived":false}])} else {json!([detail])},
         )
         .await;
+        let mut detail = detail;
+        if conflict == "detail" {
+            detail["name"] = json!("other");
+        }
         get(&mut s, "/repos/o/app", detail).await;
         let mut rules = json!([{"name":"Require CI","id":1}]);
         if !empty {
@@ -331,13 +406,35 @@ repos:
             }
             get(&mut s, "/repos/o/app/rulesets/2", rule).await;
         }
-        get(&mut s, "/repos/o/app/rulesets?per_page=100", rules).await;
+        if conflict == "verify-error" {
+            s.mock("GET", "/repos/o/app/rulesets?per_page=100")
+                .expect(1)
+                .with_body("[]")
+                .create_async()
+                .await;
+            s.mock("GET", "/repos/o/app/rulesets?per_page=100")
+                .with_status(403)
+                .with_body("{}")
+                .create_async()
+                .await;
+        } else {
+            get(&mut s, "/repos/o/app/rulesets?per_page=100", rules).await;
+        }
         let envs = if empty {
             json!({"total_count":0,"environments":[]})
         } else {
             json!({"total_count":2,"environments":[{"name":"signing"},{"name":"test"}]})
         };
-        get(&mut s, "/repos/o/app/environments?per_page=100", envs).await;
+        let path = "/repos/o/app/environments?per_page=100";
+        if conflict == "continuation" {
+            s.mock("GET", path)
+                .with_header("link", "</more>; rel=\"next\"")
+                .with_body(envs.to_string())
+                .create_async()
+                .await;
+        } else {
+            get(&mut s, path, envs).await;
+        }
         for name in ["test", "signing"] {
             let path = format!("/repos/o/app/environments/{name}");
             let mut env = json!({"name":name,"deployment_branch_policy":{"custom_branch_policies":true,"protected_branches":false}});
@@ -352,12 +449,16 @@ repos:
             if conflict == "page" {
                 refs["total_count"] = json!(3)
             }
-            get(
-                &mut s,
-                &format!("{path}/deployment-branch-policies?per_page=100"),
-                refs,
-            )
-            .await;
+            let endpoint = format!("{path}/deployment-branch-policies?per_page=100");
+            if conflict == "link" {
+                s.mock("GET", endpoint.as_str())
+                    .with_header("link", "</more>")
+                    .with_body(refs.to_string())
+                    .create_async()
+                    .await;
+            } else {
+                get(&mut s, &endpoint, refs).await;
+            }
         }
         let mut subject = json!({"use_default":false,"include_claim_keys":["repo","context","event_name","workflow_ref"]});
         if empty {
@@ -365,6 +466,9 @@ repos:
         }
         if conflict == "subject" {
             subject = json!({"use_default":false,"include_claim_keys":["repo"]})
+        }
+        if conflict == "verify-error" {
+            subject = json!({"use_default":true})
         }
         if conflict == "activate" {
             s.mock("GET", "/repos/o/app/actions/oidc/customization/sub")
@@ -387,6 +491,36 @@ repos:
         let (_server, client) = fixture(false, "").await;
         assert!(!client.diff_security_config(&config()).await.unwrap());
         client.sync_release(&config(), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_read_after_acknowledged_rule_preserves_error_and_withholds_subject() {
+        let (mut server, client) = fixture(false, "verify-error").await;
+        let rule = server
+            .mock("POST", "/repos/o/app/rulesets")
+            .expect(1)
+            .with_status(201)
+            .with_body("{}")
+            .create_async()
+            .await;
+        let never = server
+            .mock("PUT", "/repos/o/app/actions/oidc/customization/sub")
+            .expect(0)
+            .create_async()
+            .await;
+        let error = client.sync_release(&config(), false).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AppError::GitHubResponse {
+                    status: reqwest::StatusCode::FORBIDDEN,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        rule.assert_async().await;
+        never.assert_async().await;
     }
 
     #[tokio::test]
@@ -433,7 +567,17 @@ repos:
 
     #[tokio::test]
     async fn conflicting_live_state_never_writes() {
-        for key in ["actors", "policy", "extra", "page", "subject", "malformed"] {
+        for key in [
+            "actors",
+            "policy",
+            "extra",
+            "page",
+            "subject",
+            "malformed",
+            "detail",
+            "link",
+            "continuation",
+        ] {
             let (mut server, client) = fixture(key == "subject", key).await;
             let never = server
                 .mock("POST", "/repos/o/app/rulesets")
@@ -449,6 +593,26 @@ repos:
         let (_server, client) = fixture(false, "").await;
         let replaced = Config::from_yaml_str(&CONFIG.replace("42", "43"), "test").unwrap();
         assert!(client.release_plan(&replaced).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ordinary_diff_refuses_a_second_inventory_with_a_replacement_id() {
+        let (mut s, client) = fixture(false, "").await;
+        get(
+            &mut s,
+            "/orgs/o/actions/permissions/workflow",
+            json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}),
+        )
+        .await;
+        get(&mut s, "/orgs/o/teams?per_page=100", json!([])).await;
+        get(
+            &mut s,
+            "/orgs/o/repos?per_page=100",
+            json!([{"name":"app","id":43,"private":true,"visibility":"private"}]),
+        )
+        .await;
+        let err = client.diff_config(&config()).await.unwrap_err();
+        assert!(err.to_string().contains("renamed or replaced"), "{err}");
     }
 
     #[tokio::test]
@@ -475,6 +639,7 @@ repos:
     #[tokio::test]
     async fn settings_alias_cannot_target_release_identity() {
         for settings in [
+            "archived: true",
             "name: moved",
             "use_default: true",
             "include_claim_keys: [repo]",
