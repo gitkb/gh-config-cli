@@ -22,6 +22,51 @@ pub(super) fn normalize_policy(cfg: &mut Config) {
     }
 }
 
+// Check detail values before the reader compacts observed defaults.
+pub(super) fn verify_merge_settings(
+    name: &str,
+    declared: Option<&Repo>,
+    details: &RepoSettings,
+) -> AppResult<()> {
+    const MERGE_FIELDS: [&str; 4] = [
+        "allow_merge_commit",
+        "allow_squash_merge",
+        "allow_rebase_merge",
+        ALLOW_AUTO_MERGE,
+    ];
+    if let Some(local) = declared {
+        // Extensible settings are writable, but only a subset have an
+        // authoritative reader and a corresponding export representation.
+        for key in local.settings.keys() {
+            if !MERGE_FIELDS.contains(&key.as_str())
+                && key != ARCHIVED
+                && !ACTIONS_SETTING_FIELDS.iter().any(|(field, _)| key == field)
+            {
+                return Err(AppError::Config(format!(
+                    "Repo {name}: setting without a verified export representation blocks import"
+                )));
+            }
+        }
+        if !local.branch_protections.is_empty() {
+            return Err(AppError::Config(format!(
+                "Repo {name}: branch protections cannot be verified for import"
+            )));
+        }
+    }
+    for key in MERGE_FIELDS {
+        match details.get(key) {
+            Some(value) if value.is_bool() => {}
+            None if !declared.is_some_and(|repo| repo.settings.contains_key(key)) => {}
+            _ => {
+                return Err(AppError::GitHubApi(format!(
+                    "Repo {name}: incomplete or invalid {key} observation"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 impl GitHubClient {
     pub(super) async fn verified_import_snapshot(
         &self,
@@ -40,9 +85,7 @@ impl GitHubClient {
             ));
         }
 
-        let mut snapshot = self
-            .generate_unfiltered_config_from_org(Some(source))
-            .await?;
+        let mut snapshot = self.read_import_inventory(Some(source), true).await?;
         actions::merge_imported_repository_observations(
             &mut snapshot.repository_observations,
             observations,
@@ -72,6 +115,21 @@ impl GitHubClient {
                 ));
             }
         }
+        // Assignment targets need not have a repos[] entry. A scoped token
+        // can hide one from both inventories without returning an error.
+        for assignment in &source.assignments {
+            if !names.contains(&assignment.repo.to_ascii_lowercase())
+                || !snapshot
+                    .config
+                    .teams
+                    .iter()
+                    .any(|team| team.name.eq_ignore_ascii_case(&assignment.team))
+            {
+                return Err(AppError::GitHubApi(
+                    "Missing assignment target in import inventory".into(),
+                ));
+            }
+        }
         for local in &source.repos {
             let live = snapshot
                 .config
@@ -84,20 +142,6 @@ impl GitHubClient {
                         local.name
                     ))
                 })?;
-            for key in [
-                "allow_merge_commit",
-                "allow_squash_merge",
-                "allow_rebase_merge",
-            ] {
-                if local.settings.contains_key(key)
-                    && !live.settings.get(key).is_some_and(Value::is_bool)
-                {
-                    return Err(AppError::GitHubApi(format!(
-                        "Repo {}: incomplete or invalid {key} observation",
-                        local.name
-                    )));
-                }
-            }
             let observed = snapshot
                 .access_observations
                 .get(&local.name.to_ascii_lowercase());

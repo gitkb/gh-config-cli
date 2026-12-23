@@ -21,6 +21,17 @@ fn invalid() -> AppError {
     AppError::Config("Release identity lock must match the organization and every protected repository exactly. Omit both inline IDs when using a lock. Review identity changes separately.".into())
 }
 
+fn checked_lock_path(path: &str) -> AppResult<PathBuf> {
+    // Win32 strips trailing periods and spaces from ordinary path components.
+    #[cfg(windows)]
+    if path.ends_with(['.', ' ']) {
+        return Err(AppError::Config(
+            "Use a config path without trailing periods or spaces".into(),
+        ));
+    }
+    Ok(lock_path(path))
+}
+
 fn lock_path(path: &str) -> PathBuf {
     match path.rsplit_once('.') {
         Some((stem, ext)) if ext.eq_ignore_ascii_case("yaml") => {
@@ -86,7 +97,7 @@ fn publish(target: &Path, yaml: &str) -> AppResult<()> {
 
 impl IdentityLock {
     pub(crate) fn load(path: &str) -> AppResult<Option<Self>> {
-        let path = lock_path(path);
+        let path = checked_lock_path(path)?;
         let label = path.to_string_lossy();
         let io_error = |e: std::io::Error| AppError::Config(format!("Cannot read {label}: {e}"));
         let file = match File::open(&path) {
@@ -198,7 +209,7 @@ impl GitHubClient {
     }
 
     async fn create_identity_lock(&self, mut config: Config, path: &str) -> AppResult<PathBuf> {
-        let target = lock_path(path);
+        let target = checked_lock_path(path)?;
         if target.try_exists()? {
             return Err(AppError::Config(
                 "Identity lock already exists. Review a new candidate in a separate directory."
@@ -256,6 +267,15 @@ mod tests {
     }
 
     const LOCK: &str = "org: o\nowner_id: 12\nrepositories:\n  app: 42\n";
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_aliases_cannot_select_a_second_lock() {
+        for alias in ["settings.yaml.", "settings.yaml ", "settings.yaml. "] {
+            assert!(checked_lock_path(alias).is_err());
+            assert!(IdentityLock::load(alias).is_err());
+        }
+    }
 
     #[test]
     fn lock_preserves_yaml_extension_case() {

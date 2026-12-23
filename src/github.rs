@@ -1418,6 +1418,10 @@ impl GitHubClient {
     /// Also returns what couldn't be read and so is the file's, not GitHub's (a repo's webhook, ...), and what
     /// couldn't be read and isn't in the file, so the config doesn't record it.
     async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<UnfilteredConfig> {
+        self.read_import_inventory(file, false).await
+    }
+
+    async fn read_import_inventory(&self, file: Option<&Config>, verified: bool) -> AppResult<UnfilteredConfig> {
         let mut default_webhook = file
             .and_then(|file| file.default_webhook.clone())
             .map(|wh| WebhookConfig { events: sorted(&wh.events), ..wh });
@@ -1478,6 +1482,9 @@ impl GitHubClient {
             let detail_archive = archived(&full_settings, &name)?;
             let detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
             let evidence = actions::detail_visibility(&name, &full_settings)?;
+            if verified {
+                import::verify_merge_settings(&name, in_file, &full_settings)?;
+            }
             let mut settings = RepoSettings::new();
             // Only include settings we typically manage
             let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
@@ -2621,9 +2628,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_import_requires_observed_boolean_before_eliding_auto_merge() {
+        for fields in [json!({}),json!({"allow_auto_merge":"false"}),json!({"allow_auto_merge":false})] {
+            let observed = fields["allow_auto_merge"].is_boolean();
+            let mut server = mockito::Server::new_async().await;
+            let _mocks = mock_org_full(&mut server, &[("app", fields)], |_| json!([]), |_| Some(vec![])).await;
+            let yaml = "org: o\nrepos:\n- name: app\n  settings: {allow_auto_merge: true}\n";
+            let file = write_file(yaml);
+            let path = file.path().to_str().unwrap();
+            let source = Config::from_file_with_defaults(path,None).unwrap();
+            let client = client(&server);
+            let diff = client.diff_for_import(&source).await;
+            let export = client.export_config(path,false,true).await;
+            let saved = std::fs::read_to_string(path).unwrap();
+            if observed {
+                assert!(diff.unwrap());
+                export.unwrap();
+                assert!(!saved.contains("allow_auto_merge"));
+            } else {
+                assert!(diff.unwrap_err().to_string().contains("allow_auto_merge"));
+                assert!(export.unwrap_err().to_string().contains("allow_auto_merge"));
+                assert_eq!(saved,yaml);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn verified_import_refuses_scoped_inventory_failed_detail_and_actions_drift() {
         for (scenario, reason) in [
             ("missing", "missing or renamed"),
+            ("assignment", "Missing assignment target"),
+            ("unsupported", "without a verified export representation"),
             ("detail", "Cannot read repository settings"),
             ("sharing", "Actions drift in settings.access_level"),
             ("enabled", "Actions drift in settings.enabled"),
@@ -2631,12 +2666,15 @@ mod tests {
             let mut server = mockito::Server::new_async().await;
             let (name, extra) = match scenario {
                 "missing" => ("other", json!({})),
+                "unsupported" => ("app", json!({"allow_forking":false})),
                 "sharing" => ("app", json!({"private":true,"visibility":"private","access_level":"organization"})),
                 _ => ("app",json!({})),
             };
-            let mut mocks = mock_org_full(&mut server, &[(name,extra)], |_| json!([]), |_| Some(vec![])).await;
+            let teams: &[(&str, u64)] = if scenario == "assignment" { &[("core",1)] } else { &[] };
+            let mut mocks = mock_org_with_teams(&mut server, teams, &[(name,extra)], |_| json!([]), |_| Some(vec![])).await;
             let setting = match scenario {
                 "sharing" => "access_level: none",
+                "unsupported" => "allow_forking: false",
                 "enabled" => {
                     mocks.push(server.mock("GET","/repos/o/app/actions/permissions")
                         .with_body(r#"{"enabled":true}"#).create_async().await);
@@ -2649,7 +2687,10 @@ mod tests {
                 }
                 _ => "allow_merge_commit: false",
             };
-            let yaml = format!("org: o\nrepos:\n- name: app\n  settings: {{{setting}}}\n");
+            let mut yaml = format!("org: o\nrepos:\n- name: app\n  settings: {{{setting}}}\n");
+            if scenario == "assignment" {
+                yaml.push_str("assignments: [{repo: hidden, team: core, permission: push}]\n");
+            }
             let file = write_file(&yaml);
             let path = file.path().to_str().unwrap();
             let source = Config::from_file_with_defaults(path,None).unwrap();
