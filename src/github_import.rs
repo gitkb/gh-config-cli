@@ -86,6 +86,55 @@ pub(super) fn verify_merge_settings(
     Ok(())
 }
 
+pub(super) fn verify_default_branch(
+    name: &str,
+    inventory: &serde_json::Value,
+    details: &RepoSettings,
+    rule: &RequireCi,
+) -> AppResult<()> {
+    let unknown = || {
+        AppError::Config(format!(
+            "Repo {name}: cannot verify {REQUIRE_CI} coverage of the default branch"
+        ))
+    };
+    let branch = details
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .filter(|b| !b.trim().is_empty() && !b.contains(['*', '?', '[', '\\', ' ']))
+        .ok_or_else(unknown)?;
+    if inventory
+        .get("default_branch")
+        .is_some_and(|b| b.as_str() != Some(branch))
+    {
+        return Err(unknown());
+    }
+    let conditions = rule
+        .conditions
+        .as_object()
+        .filter(|c| c.len() == 1)
+        .ok_or_else(unknown)?;
+    let refs = conditions
+        .get("ref_name")
+        .and_then(|r| r.as_object())
+        .filter(|r| r.len() == 2)
+        .ok_or_else(unknown)?;
+    let target = format!("refs/heads/{branch}");
+    let selectors = |key: &str| -> AppResult<Vec<String>> {
+        serde_json::from_value(refs.get(key).ok_or_else(unknown)?.clone()).map_err(|_| unknown())
+    };
+    // An explicit positive match proves inclusion even alongside other patterns.
+    // Never guess that a wildcard exclusion misses the default branch.
+    let matches = |s: &String| matches!(s.as_str(), "~DEFAULT_BRANCH" | "~ALL") || s == &target;
+    if !selectors("include")?.iter().any(matches)
+        || selectors("exclude")?.iter().any(|s| {
+            matches(s) || !s.starts_with("refs/heads/") || s.contains(['*', '?', '[', '\\', '{'])
+        })
+    {
+        return Err(unknown());
+    }
+    Ok(())
+}
+
 fn verify_required_checks(local: &Repo, live: &Repo) -> AppResult<()> {
     if local.required_checks.is_empty() {
         return Ok(());

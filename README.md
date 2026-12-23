@@ -522,6 +522,10 @@ explicit application pins, inactive managed rulesets and broader bypass permissi
 including new members or write grants through overlapping teams. Organization
 owners must already have a reviewed admin role. Both snapshots must have unique
 users, team names and team/repository pairs, ignoring case.
+The active `Require CI` ruleset must cover the observed default branch through
+`~DEFAULT_BRANCH`, `~ALL` or an exact branch ref. Exclusions must be literal
+branch refs that leave the default branch covered. Wildcard exclusions require
+manual review.
 First adoption requires active
 standard checks and reviewed team rosters for every bypass. Team repository
 assignments must report an exact built-in role. Verified exports retain explicit

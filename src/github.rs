@@ -1598,8 +1598,10 @@ impl GitHubClient {
                 Ok(found) => {
                     if mode != ImportMode::Ordinary
                         && (!file_checks.is_empty() || found.as_ref().is_some_and(|rule| !rule.checks.is_empty()))
-                        && !found.as_ref().is_some_and(|rule| rule.standard) {
-                        return Err(AppError::Config(format!("Repo {name}: missing, inactive or nonstandard {REQUIRE_CI} ruleset blocks import")));
+                    {
+                        let rule = found.as_ref().filter(|rule| rule.standard).ok_or_else(||
+                            AppError::Config(format!("Repo {name}: missing, inactive or nonstandard {REQUIRE_CI} ruleset blocks import")))?;
+                        import::verify_default_branch(&name, &repo, &full_settings, rule)?;
                     }
                     // The file's order when it names the same checks, so regenerating doesn't reorder them.
                     let checks = match found.as_ref().map(|r| r.checks.clone()).unwrap_or_default() {
@@ -2673,7 +2675,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_import_rejects_lost_checks_pins_and_wider_bypass() {
-        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","external","adopt-evaluate","write","new-write","approved-write","match"] {
+        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","external","adopt-evaluate","write","new-write","approved-write","wrong-ref","excluded","unknown-exclusion","no-default","adopt-wrong","literal","match"] {
             let mut server = mockito::Server::new_async().await;
             let mode = if case == "always" { "always" } else { "pull_request" };
             let team = if case == "new-team" { 8 } else { 7 };
@@ -2689,8 +2691,16 @@ mod tests {
             if case == "nonstandard" {
                 held["rules"][0]["parameters"]["do_not_enforce_on_create"] = json!(true);
             }
+            match case {
+                "wrong-ref" | "adopt-wrong" => held["conditions"]["ref_name"]["include"] = json!(["refs/heads/staging"]),
+                "excluded" => held["conditions"]["ref_name"]["exclude"] = json!(["refs/heads/main"]),
+                "unknown-exclusion" => held["conditions"]["ref_name"]["exclude"] = json!(["refs/heads/m*"]),
+                "literal" => held["conditions"]["ref_name"] = json!({"include":["refs/heads/main"],"exclude":["refs/heads/staging"]}),
+                _ => {}
+            }
             let rules = if case == "missing" { vec![] } else { vec![held] };
-            let mut mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",json!({}))],
+            let detail = if case == "no-default" { json!({}) } else { json!({"default_branch":"main"}) };
+            let mut mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",detail)],
                 |_|json!([]), |_|Some(rules.clone())).await;
             if matches!(case, "write" | "new-write" | "approved-write") {
                 mocks.remove(5).remove_async().await;
@@ -2708,7 +2718,7 @@ mod tests {
                 "write" => format!("{yaml}assignments: [{{repo: app, team: core, permission: pull}}]\n"),
                 "approved-write" => format!("{yaml}assignments: [{{repo: app, team: core, permission: push}}]\n"),
                 "external" => yaml.replace("teams: [{name: core, members: []}]\n",""),
-                "adopt-evaluate" => "org: o\nteams: [{name: core, members: []}]\nrepos: [{name: app}]\n".to_owned(),
+                "adopt-evaluate" | "adopt-wrong" => "org: o\nteams: [{name: core, members: []}]\nrepos: [{name: app}]\n".to_owned(),
                 _ => yaml.to_owned(),
             };
             let file = write_file(&yaml);
@@ -2718,7 +2728,7 @@ mod tests {
             for mode in [ImportMode::Verified, ImportMode::PreserveMergeSettings] {
                 let diff = client.diff_with_mode(&source,mode).await;
                 let export = client.export_config(path,false,mode).await;
-                if matches!(case, "match" | "approved-write") {
+                if matches!(case, "match" | "literal" | "approved-write") {
                     diff.unwrap();
                     export.unwrap();
                     let output = Config::from_file_with_defaults(path,None).unwrap();
