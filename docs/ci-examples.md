@@ -7,7 +7,7 @@ Automate validation, syncing, and PR creation for your GitHub org configuration.
 ## Prerequisites
 
 - Store a **fine-grained PAT** with required permissions as a secret named `GH_PAT`.
-- The built-in `GITHUB_TOKEN` is used for creating PRs.
+- The scheduled example uses a separate `PR_PAT` for publication in the config repository.
 
 ---
 
@@ -68,6 +68,40 @@ jobs:
 
 ## Advanced Workflow: Scheduled Diff and Auto-PR
 
+**Inventory.** The strict commands below use `GH_PAT`. GitHub
+[requires Contents write to read merge settings](https://docs.github.com/en/rest/repos/repos#get-a-repository)
+on each repository where you verify those settings. If the token cannot see
+a declared setting such as `allow_merge_commit`, strict verification exits 2.
+
+Both inventory modes need these additional repository permissions on `GH_PAT`
+when the corresponding policy is configured.
+
+- For `release_protection`, grant **Actions read** on each protected private
+  repository for [environment](https://docs.github.com/en/rest/deployments/environments#get-an-environment)
+  and [OIDC subject](https://docs.github.com/en/rest/actions/oidc#get-the-customization-template-for-an-oidc-subject-claim-for-a-repository) checks.
+- For `default_labels`, grant **Issues read** or **Pull requests read** on
+  each eligible private repository so the diff can
+  [list labels](https://docs.github.com/en/rest/issues/labels#list-labels-for-a-repository).
+
+A denied read stops verified diff with exit 2. `--preserve-merge-settings`
+only changes how merge settings are handled. Permissions on `PR_PAT` apply
+only to publishing the PR.
+
+With the Contents read-only token in the [PAT guide](./pat-setup.md), replace
+both CLI lines below with these versions. Keep the exit handling and PR gate.
+This preserves the four merge settings in the file and excludes them from the
+scheduled comparison. Have an authorized owner verify them separately.
+
+```bash
+"$HOME/bin/gh-config" diff config.yaml --for-import --preserve-merge-settings || result=$?
+"$HOME/bin/gh-config" sync-from-org config.yaml --org "$OWNER" --verified --preserve-merge-settings
+```
+
+**Publication.** Scope `PR_PAT` to the configuration repository with
+[Contents write and Pull requests write](https://github.com/peter-evans/create-pull-request#token)
+to push the update branch and open the PR. The workflow's `permissions` block
+controls the built-in checkout token only.
+
 ```yaml
 name: Check Diff and Create PR
 
@@ -77,8 +111,7 @@ on:
   workflow_dispatch: # Allow manual trigger
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   diff-and-pr:
@@ -100,45 +133,31 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
           RUST_LOG: info
         run: |
-          set +e
-          $HOME/bin/gh-config diff config.yaml > diff_output.txt 2>&1
-          EXIT_CODE=$?
-          cat diff_output.txt
-          echo "EXIT_CODE=$EXIT_CODE" >> $GITHUB_ENV
-          DIFF_CONTENT="$(cat diff_output.txt)"
-          echo "diff<<EOF" >> $GITHUB_OUTPUT
-          echo "$DIFF_CONTENT" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-          if [ $EXIT_CODE -eq 0 ]; then
-            echo "No differences found."
-            exit 0
-          elif [ $EXIT_CODE -eq 1 ]; then
-            echo "Differences found."
-            exit 0
-          else
-            echo "gh-config diff failed with exit code $EXIT_CODE"
-            exit $EXIT_CODE
-          fi
+          set -euo pipefail
+          result=0
+          "$HOME/bin/gh-config" diff config.yaml --for-import || result=$?
+          case "$result" in
+            0) echo "No changes" ;;
+            1) echo "import=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$result" ;;
+          esac
       - name: Generate New Config
-        if: env.EXIT_CODE == 1
+        id: export
+        if: steps.diff.outputs.import == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GH_PAT }}
+          OWNER: ${{ github.repository_owner }}
           RUST_LOG: info
         run: |
-          $HOME/bin/gh-config sync-from-org config.yaml --org gitkb
+          "$HOME/bin/gh-config" sync-from-org config.yaml --org "$OWNER" --verified
       - name: Create PR
-        if: env.EXIT_CODE == 1
+        if: success() && steps.diff.outputs.import == 'true' && steps.export.outcome == 'success'
         uses: peter-evans/create-pull-request@v7
         with:
-          token: ${{ secrets.GH_PAT }}
+          token: ${{ secrets.PR_PAT }}
           branch: auto-update-config
           title: "Auto-update config.yaml from GitHub state"
-          body: |
-            Differences found between local config and GitHub state. Updating config.yaml with latest changes.
-            Diff output:
-            ```
-            ${{ steps.diff.outputs.diff }}
-            ```
+          body: "Verified differences detected. Review the config changes and the workflow log before merging."
           commit-message: "gh-config sync-from-org detected config.yaml differences from GitHub Org state. Updating to match."
           delete-branch: true
           add-paths: config.yaml
@@ -151,7 +170,7 @@ jobs:
 
 - Go to **Settings > Secrets and variables > Actions**.
 - Add a new secret named `GH_PAT` with your fine-grained PAT.
-- The built-in `GITHUB_TOKEN` is used for PR creation.
+- For the scheduled example, add `PR_PAT` as described above and install a CLI build supporting the selected verification flags.
 
 ---
 

@@ -101,6 +101,10 @@ cargo build --release
 
 ### Commands
 
+To adopt [release protection](#release-protection-for-private-repositories)
+for the first time, run `gh-config lock config.yaml` with `GITHUB_TOKEN` set.
+Review and commit the generated `config.lock.yaml` before syncing.
+
 - **Diff local config with GitHub:**
 
 ```bash
@@ -489,23 +493,62 @@ repos:
       can_approve_pull_request_reviews: false
 ```
 
+For automated imports use `gh-config diff config.yaml --for-import`. Exit 0
+means no change. Only exit 1 permits an import. Security or release drift,
+unresolved managed state and verification errors exit 2. Stop on any other
+failure. Label-only drift also exits 2. Use `sync` to reconcile labels because
+export retains the label declarations. This mode checks the policies during the full diff. Follow exit 1
+with `gh-config sync-from-org config.yaml --org OWNER --verified`. This
+rechecks the actual export snapshot before writing. Both commands require
+coverage of every configured repository and assignment target, plus matching declared
+Actions settings, including access levels. A missing repo can mean a scoped
+token. Resolve visibility or remove a confirmed deletion in a separate
+reviewed change. Failed repository detail reads stop all exports.
+Verified automation supports the three merge methods, auto-merge, archive
+state and repository Actions settings. Any other declared repository
+setting blocks automated import until it has a verified reader and export
+representation. On Windows, use filenames without trailing periods or spaces.
+
+GitHub [requires Contents write to view merge settings](https://docs.github.com/en/rest/repos/repos#get-a-repository).
+For scheduled jobs without that permission, add `--preserve-merge-settings`
+to **both** verified commands. This excludes merge, rebase, squash and auto-merge
+switches from comparison and import. Existing declarations remain exactly as
+configured, even explicit false values. New repositories receive no merge
+declarations. Review those switches with an authorized owner separately.
+Other verification requirements still apply, including team and user coverage.
+Unobservable default and per-repository branch protections block verified import.
+Verified imports also reject custom team roles, lost required checks, changed
+explicit application pins, inactive managed rulesets and broader bypass permissions,
+including new members or write grants through overlapping teams. Organization
+owners must already have a reviewed admin role. Both snapshots must have unique
+users, team names and team/repository pairs, ignoring case. Verified imports
+require an explicit null parent for every team because a flat roster cannot
+represent inherited membership.
+The active `Require CI` ruleset must cover the observed default branch through
+`~DEFAULT_BRANCH`, `~ALL` or an exact branch ref. Exclusions must be literal
+branch refs that leave the default branch covered. Wildcard exclusions require
+manual review.
+First adoption requires active
+standard checks and reviewed team rosters for every bypass. Team repository
+assignments must report an exact built-in role. Verified exports retain explicit
+default settings, including `archived: false` and `allow_auto_merge: false`. They leave undeclared
+organization Actions defaults unmanaged.
+
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 
 `sync --dry-run` validates all security reads/selections before any write. It manages only named existing runner groups and admits only explicitly selected existing private repositories to repository-level runners. A repository's runner admission is removed before this tool publishes it; a failed removal stops publication. This ordering assumes no other writer changes runner admission between the command's preflight reads and publication. A separate dry-run does not lock live settings or reserve its result for a later sync. Keep runner access checks outside PR-editable workflows. These settings enforce GitHub admission; a third-party provisioner's separate installation scope and billing controls must also be restricted.
 
 ### Release protection for private repositories
 
-Declare this optional block under an existing private repo. Verify the numeric
-IDs with `gh api repos/OWNER/REPO --jq '[.id,.owner.id]'`. Check **all** OIDC
+Declare this optional block under an existing private repo. Check **all** OIDC
 consumers before adoption because GitHub changes the entire repo's subject.
 
 ```yaml
+org: example
 repos:
 - name: app
   visibility: private
   release_protection:
-    repository_id: 42
-    owner_id: 12
     tag_ruleset: Release tags
     tag_prefix: v
     branch: main
@@ -513,6 +556,31 @@ repos:
     environments: [test, signing]
     oidc_subject: [repo, context, event_name, workflow_ref]
 ```
+
+Run `gh-config lock config.yaml` once with a token that can read the protected
+repositories. The command reads GitHub metadata and creates `config.lock.yaml`
+next to the resolved config target. Symlinks share the target’s lock. A `.yaml` suffix becomes `.lock.yaml`, preserving extension case. For any
+other filename the CLI appends `.lock`, so `settings.yml` uses `settings.yml.lock`
+and `settings.yaml` uses `settings.lock.yaml`. Review the organization, owner ID and repository IDs against
+your existing trust policy and commit both files together. For example, the
+generated file for this config could contain
+
+```yaml
+org: example
+owner_id: 12
+repositories:
+  app: 42
+```
+
+The lock command refuses to overwrite an existing file. To change the set of
+protected repositories, copy the candidate config to a fresh directory, run
+`gh-config lock` on that copy and compare the new lock with the committed one.
+Investigate any changed ID before adopting it. Remove the lock with the last
+release declaration. Sync, diff and import never generate or refresh pins.
+The lock must cover exactly the protected repos. Existing configs with both
+`repository_id` and `owner_id` inline keep working without a lock. To migrate,
+remove both fields from every protected repo before generating the lock and
+verify that the generated IDs match the old pins.
 
 This policy protects creation, updates and deletion of flat tag names beginning
 with the configured prefix. A single wildcard does not cover hierarchical

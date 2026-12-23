@@ -418,7 +418,7 @@ fn config_type_error_context(path: &serde_path_to_error::Path) -> Option<String>
             };
             match segments.next()? {
                 Segment::Map { key } if key == "release_protection" => {
-                    return Some(format!("repos[{index}].release_protection: expected a release policy with correctly typed fields"));
+                    return Some(format!("repos[{index}].release_protection: expected a release policy with correctly typed fields and either both inline IDs or a reviewed .lock.yaml file"));
                 }
                 Segment::Map { key } if key == "settings" => {
                     return Some(format!("repos[{index}].settings: expected a mapping of repository setting names to values"));
@@ -450,7 +450,7 @@ fn yaml_input_error(path: &str, error: serde_yaml::Error) -> crate::error::AppEr
     crate::error::AppError::Config(format!("{path}: invalid YAML{location}"))
 }
 
-fn read_config_yaml(mut reader: impl std::io::Read, path: &str) -> crate::error::AppResult<Value> {
+pub(crate) fn read_config_yaml(mut reader: impl std::io::Read, path: &str) -> crate::error::AppResult<Value> {
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
@@ -461,6 +461,10 @@ fn read_config_yaml(mut reader: impl std::io::Read, path: &str) -> crate::error:
 impl Config {
     /// Loads config from main file, optionally merging with defaults.config.yaml if present.
     pub fn from_file_with_defaults(main_path: &str, defaults_path: Option<&str>) -> crate::error::AppResult<Self> {
+        Ok(Self::load_with_lock(main_path, defaults_path)?.0)
+    }
+
+    pub(crate) fn load_with_lock(main_path: &str, defaults_path: Option<&str>) -> crate::error::AppResult<(Self, Option<crate::github::identity::IdentityLock>)> {
         let main_file = std::fs::File::open(main_path).map_err(crate::error::AppError::Io)?;
         let mut main_config = read_config_yaml(main_file, main_path)?;
 
@@ -471,7 +475,11 @@ impl Config {
             }
         }
 
-        Self::from_value(main_config, main_path)
+        let lock = crate::github::identity::IdentityLock::load(main_path)?;
+        if let Some(lock) = &lock {
+            lock.bind(&mut main_config)?;
+        }
+        Ok((Self::from_value(main_config, main_path)?, lock))
     }
 
     /// Reads a config from YAML text; `main_path` names it in errors. Checked like a config file.
@@ -479,7 +487,16 @@ impl Config {
         Self::from_value(serde_yaml::from_str(text).map_err(|error| yaml_input_error(main_path, error))?, main_path)
     }
 
-    fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
+    pub(crate) fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
+        Self::decode(main_config, main_path, false)
+    }
+
+    pub(crate) fn for_discovery(mut raw: Value, path: &str) -> crate::error::AppResult<Self> {
+        crate::github::identity::prepare_discovery(&mut raw)?;
+        Self::decode(raw, path, true)
+    }
+
+    fn decode(main_config: Value, main_path: &str, discovery: bool) -> crate::error::AppResult<Self> {
         // Refuse unknown/misplaced keys with file and schema context; credential-capable boundaries redact unclassified input.
         let mut config: Config = serde_path_to_error::deserialize(main_config)
             .map_err(|e| {
@@ -490,7 +507,11 @@ impl Config {
             })?;
         for (index, repo) in config.repos.iter_mut().enumerate() {
             if let Some(policy) = &repo.release_protection {
-                policy.validate(&config.org, repo, index)?;
+                if discovery {
+                    policy.validate_declaration(&config.org, repo, index)?;
+                } else {
+                    policy.validate(&config.org, repo, index)?;
+                }
             }
             if repo.actions.is_some() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{index}]: do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions")));
