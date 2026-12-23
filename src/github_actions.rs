@@ -1560,11 +1560,17 @@ impl GitHubClient {
                         || has_actions_settings(r)
                 });
         let mut inventory: Vec<AdmissionRepo> = if needs_inventory {
-            self.get_all(&format!(
-                "{}/orgs/{}/repos?type=all&per_page=100",
-                self.api_url, self.org
-            ))
-            .await?
+            let url = format!("{}/orgs/{}/repos?type=all&per_page=100", self.api_url, self.org);
+            if config.repos.iter().any(|r| r.release_protection.is_some()) {
+                // Validate ownership and canonical spelling before projecting the
+                // response onto the smaller runner-admission schema.
+                let rows = self.get_all::<serde_json::Value>(&url).await?;
+                release::check_release_inventory(config, &rows)?;
+                rows.into_iter().map(serde_json::from_value).collect::<Result<_, _>>()
+                    .map_err(|_| AppError::GitHubApi("Invalid release repository inventory".into()))?
+            } else {
+                self.get_all(&url).await?
+            }
         } else {
             Vec::new()
         };

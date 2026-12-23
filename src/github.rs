@@ -1420,7 +1420,7 @@ impl GitHubClient {
         // Imports run with their own inventory. Never copy a release pin onto
         // a replacement ID, canonical spelling or conflicting visibility.
         if let Some(source) = file {
-            release::check_import_inventory(source, &repo_json)?;
+            release::check_release_inventory(source, &repo_json)?;
         }
         for repo in repo_json {
             let name = repo["name"].as_str().ok_or_else(|| AppError::GitHubApi("Missing repo name".to_string()))?.to_string();
@@ -1816,14 +1816,15 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
-        if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
-            self.plan_actions_policy(local_config).await?;
-        }
+        let preflight = if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
+            self.plan_actions_policy(local_config).await?.3
+        } else { std::collections::BTreeMap::new() };
         let release_drift = self.release_plan(local_config).await?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let UnfilteredConfig { config: github_config, mut unread, access_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+        let UnfilteredConfig { config: github_config, mut unread, access_observations, mut repository_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+        actions::merge_imported_repository_observations(&mut repository_observations, preflight)?;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.

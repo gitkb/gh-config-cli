@@ -47,7 +47,7 @@ fn checked_list<'a>(data: &'a Value, key: &str) -> AppResult<&'a Vec<Value>> {
         })
 }
 
-pub(super) fn check_import_inventory(source: &Config, inventory: &[Value]) -> AppResult<()> {
+pub(super) fn check_release_inventory(source: &Config, inventory: &[Value]) -> AppResult<()> {
     for repo in &source.repos {
         let Some(pin) = &repo.release_protection else {
             continue;
@@ -60,8 +60,7 @@ pub(super) fn check_import_inventory(source: &Config, inventory: &[Value]) -> Ap
         });
         let Some(row) = matches.next() else {
             return Err(AppError::GitHubApi(
-                "Missing release repository in import inventory. Original declaration retained."
-                    .into(),
+                "Missing release repository in inventory. Review the declaration.".into(),
             ));
         };
         if matches.next().is_some()
@@ -75,7 +74,7 @@ pub(super) fn check_import_inventory(source: &Config, inventory: &[Value]) -> Ap
                 .is_some_and(|owner| owner["id"] != pin.owner_id)
         {
             return Err(AppError::GitHubApi(
-                "Release repository renamed or replaced. Review the migration before import."
+                "Release repository renamed or replaced. Review the migration before continuing."
                     .into(),
             ));
         }
@@ -373,10 +372,21 @@ repos:
         let mut c = GitHubClient::new("test", "o");
         c.api_url = s.url();
         let detail = json!({"name":"app","full_name":"o/app","id":42,"owner":{"id":12},"private":true,"visibility":"private","archived":false});
+        let mut inventory = vec![detail.clone()];
+        match conflict {
+            "inventory" => {
+                inventory[0]["private"] = json!(false);
+                inventory[0]["visibility"] = json!("public");
+            }
+            "owner" => inventory[0]["owner"]["id"] = json!(99),
+            "full_name" => inventory[0]["full_name"] = json!("other/app"),
+            "mixed" => inventory.push(json!({"id":7,"name":"second","private":true,"visibility":"private","archived":false})),
+            _=>{}
+        }
         get(
             &mut s,
             "/orgs/o/repos?type=all&per_page=100",
-            if conflict=="inventory" {json!([{"id":42,"name":"app","private":false,"visibility":"public","archived":false}])} else {json!([detail])},
+            json!(inventory),
         )
         .await;
         let mut detail = detail;
@@ -596,6 +606,58 @@ repos:
     }
 
     #[tokio::test]
+    async fn mixed_diff_reconciles_other_managed_repository_identity() {
+        let (mut s, client) = fixture(false, "mixed").await;
+        let workflow =
+            json!({"default_workflow_permissions":"read","can_approve_pull_request_reviews":false});
+        get(
+            &mut s,
+            "/orgs/o/actions/permissions/workflow",
+            workflow.clone(),
+        )
+        .await;
+        get(&mut s, "/orgs/o/teams?per_page=100", json!([])).await;
+        get(&mut s, "/orgs/o/members?per_page=100", json!([])).await;
+        let other = json!({"name":"second","full_name":"o/second","id":8,"private":true,"visibility":"private","archived":false});
+        get(&mut s,"/orgs/o/repos?per_page=100",json!([{"id":42,"name":"app","private":true,"visibility":"private","archived":false},other])).await;
+        get(
+            &mut s,
+            "/repos/o/second/actions/permissions/workflow",
+            workflow,
+        )
+        .await;
+        get(&mut s, "/repos/o/second", other).await;
+        for name in ["app", "second"] {
+            get(
+                &mut s,
+                &format!("/repos/o/{name}/hooks?per_page=100"),
+                json!([]),
+            )
+            .await;
+            get(
+                &mut s,
+                &format!("/repos/o/{name}/actions/permissions/access"),
+                json!({"access_level":"none"}),
+            )
+            .await;
+            get(
+                &mut s,
+                &format!("/repos/o/{name}/rulesets?includes_parents=false&per_page=100"),
+                json!([]),
+            )
+            .await;
+        }
+        let text=format!("{CONFIG}- name: second\n  visibility: private\n  actions: {{default_workflow_permissions: read}}\n");
+        let parsed = Config::from_yaml_str(&text, "mixed").unwrap();
+        let err = client.diff_config(&parsed).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("second: policy observation differs"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn ordinary_diff_refuses_a_second_inventory_with_a_replacement_id() {
         let (mut s, client) = fixture(false, "").await;
         get(
@@ -619,21 +681,23 @@ repos:
     async fn numeric_admin_matches_and_inconsistent_inventory_blocks_sync_and_diff() {
         let (_server, client) = fixture(false, "numeric").await;
         assert!(!client.diff_security_config(&config()).await.unwrap());
-        let (mut server, mut client) = fixture(true, "inventory").await;
-        let never = server
-            .mock("POST", "/repos/o/app/rulesets")
-            .expect(0)
-            .create_async()
-            .await;
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), CONFIG).unwrap();
-        assert!(client
-            .sync(file.path().to_str().unwrap(), false)
-            .await
-            .is_err());
-        assert!(client.diff_security_config(&config()).await.is_err());
-        assert!(client.diff_config(&config()).await.is_err());
-        never.assert_async().await;
+        for conflict in ["inventory", "owner", "full_name"] {
+            let (mut server, mut client) = fixture(true, conflict).await;
+            let never = server
+                .mock("POST", "/repos/o/app/rulesets")
+                .expect(0)
+                .create_async()
+                .await;
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), CONFIG).unwrap();
+            assert!(client
+                .sync(file.path().to_str().unwrap(), false)
+                .await
+                .is_err());
+            assert!(client.diff_security_config(&config()).await.is_err());
+            assert!(client.diff_config(&config()).await.is_err());
+            never.assert_async().await;
+        }
     }
 
     #[tokio::test]
