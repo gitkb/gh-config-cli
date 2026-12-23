@@ -493,6 +493,11 @@ repos:
       can_approve_pull_request_reviews: false
 ```
 
+For automated imports use `gh-config diff config.yaml --for-import`. Exit 0
+means no change. Only exit 1 permits an import. Security or release drift,
+unresolved managed state and verification errors exit 2. Stop on any other
+failure. This mode checks the policies during the full diff.
+
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 
 `sync --dry-run` validates all security reads/selections before any write. It manages only named existing runner groups and admits only explicitly selected existing private repositories to repository-level runners. A repository's runner admission is removed before this tool publishes it; a failed removal stops publication. This ordering assumes no other writer changes runner admission between the command's preflight reads and publication. A separate dry-run does not lock live settings or reserve its result for a later sync. Keep runner access checks outside PR-editable workflows. These settings enforce GitHub admission; a third-party provisioner's separate installation scope and billing controls must also be restricted.
@@ -518,7 +523,7 @@ repos:
 
 Run `gh-config lock config.yaml` once with a token that can read the protected
 repositories. The command reads GitHub metadata and creates `config.lock.yaml`
-next to the config. A lowercase `.yaml` suffix becomes `.lock.yaml`. For any
+next to the config. A `.yaml` suffix becomes `.lock.yaml`, preserving extension case. For any
 other filename the CLI appends `.lock`, so `settings.yml` uses `settings.yml.lock`
 and `settings.yaml` uses `settings.lock.yaml`. Review the organization, owner ID and repository IDs against
 your existing trust policy and commit both files together. For example, the

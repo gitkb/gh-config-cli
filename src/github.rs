@@ -1821,6 +1821,15 @@ impl GitHubClient {
 
     /// Diff the same parsed snapshot that selected the client's organization.
     pub async fn diff_config(&self, local_config: &Config) -> AppResult<bool> {
+        self.diff_impl(local_config, false).await
+    }
+
+    /// Only a verified ordinary difference may trigger automated import.
+    pub async fn diff_for_import(&self, local_config: &Config) -> AppResult<bool> {
+        self.diff_impl(local_config, true).await
+    }
+
+    async fn diff_impl(&self, local_config: &Config, for_import: bool) -> AppResult<bool> {
         let validated = Config::from_yaml_str(
             &serde_yaml::to_string(local_config)?,
             "parsed diff configuration",
@@ -1831,10 +1840,17 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
-        let preflight = if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
-            self.plan_actions_policy(local_config).await?.3
+        let preflight = if for_import || local_config.repos.iter().any(|r| r.release_protection.is_some()) {
+            let (plan, unmanaged, _, observations) = self.plan_actions_policy(local_config).await?;
+            if for_import && (!plan.is_empty() || !unmanaged.is_empty()) {
+                return Err(AppError::Config("Actions security drift blocks import. Run diff --security-only for details.".into()));
+            }
+            observations
         } else { std::collections::BTreeMap::new() };
         let release_drift = self.release_plan(local_config).await?;
+        if for_import && !release_drift.is_empty() {
+            return Err(AppError::Config("Release drift blocks import. Run diff --security-only for details.".into()));
+        }
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
@@ -2006,6 +2022,9 @@ impl GitHubClient {
         // Those repos match above only because their webhook came from the file: that says nothing about GitHub.
         if !unread.is_empty() {
             println!("Unresolved live state (unread settings or effective policy drift): {}", unread.join(", "));
+            if for_import {
+                return Err(AppError::Config("Unresolved live state blocks import.".into()));
+            }
         }
         Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty() || !release_drift.is_empty())
     }
@@ -2864,10 +2883,13 @@ mod tests {
 
         let missing = mock_labels(&mut server, "r", json!([])).await;
         assert!(client.diff(path).await.expect("diff"), "a missing default label is no difference");
+        let input = Config::from_file_with_defaults(path, None).unwrap();
+        assert!(client.diff_for_import(&input).await.expect("verified label drift"));
         missing.remove_async().await;
         let _present = mock_labels(&mut server, "r", json!([{"name": "ok-to-test", "color": "0e8a16", "description": "Run CI"},
             {"name": "needs review", "color": "fbca04", "description": null}, {"name": "bug", "color": "d73a4a", "description": null}])).await;
         assert!(!client.diff(path).await.expect("diff"), "labels that match, plus one of the repo's own, are a difference");
+        assert!(!client.diff_for_import(&input).await.expect("verified match"));
     }
 
     #[tokio::test]

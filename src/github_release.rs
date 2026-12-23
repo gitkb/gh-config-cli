@@ -545,6 +545,15 @@ repos:
     }
 
     #[tokio::test]
+    async fn automated_import_stops_on_release_drift_and_verification_errors() {
+        let (_s, client) = fixture(true, "").await;
+        let err = client.diff_for_import(&config()).await.unwrap_err();
+        assert!(err.to_string().contains("Release drift blocks import"), "{err}");
+        let (_s, client) = fixture(false, "detail").await;
+        assert!(client.diff_for_import(&config()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn missing_controls_are_planned_before_subject_and_partial_apply_fails() {
         let (mut server, client) = fixture(true, "").await;
         let plan = client.release_plan(&config()).await.unwrap();

@@ -22,9 +22,11 @@ fn invalid() -> AppError {
 }
 
 fn lock_path(path: &str) -> PathBuf {
-    match path.strip_suffix(".yaml") {
-        Some(stem) => PathBuf::from(format!("{stem}.lock.yaml")),
-        None => PathBuf::from(format!("{path}.lock")),
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("yaml") => {
+            PathBuf::from(format!("{stem}.lock.{ext}"))
+        }
+        _ => PathBuf::from(format!("{path}.lock")),
     }
 }
 
@@ -89,7 +91,15 @@ impl IdentityLock {
         let io_error = |e: std::io::Error| AppError::Config(format!("Cannot read {label}: {e}"));
         let file = match File::open(&path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A valid config name may already be at the filesystem component limit.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidFilename
+                ) =>
+            {
+                return Ok(None)
+            }
             Err(e) => return Err(io_error(e)),
         };
         let value = read_config_yaml(file, &label).map_err(|err| match err {
@@ -244,6 +254,28 @@ mod tests {
     }
 
     const LOCK: &str = "org: o\nowner_id: 12\nrepositories:\n  app: 42\n";
+
+    #[test]
+    fn lock_preserves_yaml_extension_case() {
+        for ext in ["YAML", "yaml", "Yaml"] {
+            assert_eq!(
+                lock_path(&format!("a.{ext}")),
+                PathBuf::from(format!("a.lock.{ext}"))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ordinary_input_near_filename_limit_does_not_require_a_companion() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{}.yaml", "a".repeat(246)));
+        let path = file.to_str().unwrap();
+        fs::write(path, CONFIG).unwrap();
+        Config::from_file_with_defaults(path, None).unwrap();
+        fs::write(path, input()).unwrap();
+        assert!(Config::from_file_with_defaults(path, None).is_err());
+    }
 
     #[test]
     fn companion_paths_are_distinct_and_publication_never_clobbers() {

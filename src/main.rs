@@ -40,6 +40,9 @@ enum OrgCommand {
         /// Check only declared Actions security policies (exit 0 match, 1 drift, 2 error)
         #[arg(long)]
         security_only: bool,
+        /// Full diff for automated import. Exit 2 on security drift or verification failure.
+        #[arg(long, conflicts_with = "security_only")]
+        for_import: bool,
     },
     /// Sync local config to GitHub
     Sync {
@@ -85,7 +88,9 @@ enum AppCommand {
 async fn main() {
     env_logger::init();
     let args = Args::parse();
-    let security_only = matches!(&args.command, Command::Org(OrgCommand::Diff { security_only: true, .. }));
+    let separate_errors = matches!(&args.command, Command::Org(
+        OrgCommand::Diff { security_only: true, .. } | OrgCommand::Diff { for_import: true, .. }
+    ));
     match run(args).await {
         Ok(false) => process::exit(0), // No diffs or successful sync/sync-from-org
         Ok(true) => {
@@ -94,7 +99,7 @@ async fn main() {
         }
         Err(e) => {
             error!("Application error: {}", e);
-            process::exit(if security_only { 2 } else { 1 }); // Error occurred
+            process::exit(if separate_errors { 2 } else { 1 }); // Error occurred
         }
     }
 }
@@ -151,17 +156,23 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
     match command {
         OrgCommand::Lock { config } => {
             let path = GitHubClient::lock_release_identities(token, &config).await?;
-            println!("Review and commit {} alongside the configuration.", path.display());
+            report_lock(std::io::stdout().lock(), &path)?;
             Ok(false)
         }
-        OrgCommand::Diff { config, security_only } => {
+        OrgCommand::Diff { config, security_only, for_import } => {
             info!("Starting gh-config-cli with command: diff, config: {}", config);
             let snapshot = Config::from_file_with_defaults(&config, None)?;
             if snapshot.org.trim().is_empty() {
                 return Err(error::AppError::Config("Missing or empty org in configuration".into()));
             }
             let client = GitHubClient::new(token, &snapshot.org);
-            if security_only { client.diff_security_config(&snapshot).await } else { client.diff_config(&snapshot).await }
+            if security_only {
+                client.diff_security_config(&snapshot).await
+            } else if for_import {
+                client.diff_for_import(&snapshot).await
+            } else {
+                client.diff_config(&snapshot).await
+            }
         }
         OrgCommand::Sync { config, dry_run } => {
             info!("Starting gh-config-cli with command: sync, config: {}", config);
@@ -200,4 +211,17 @@ fn client_for_config(token: &str, config_path: &str) -> AppResult<GitHubClient> 
         ));
     }
     Ok(GitHubClient::new(token, &config.org))
+}
+
+fn report_lock(mut out: impl std::io::Write, path: &std::path::Path) -> AppResult<()> {
+    writeln!(out, "Review and commit {} alongside the configuration.", path.display())
+        .and_then(|()| out.flush())
+        .map_err(|e| error::AppError::Io(std::io::Error::new(e.kind(),
+            format!("Lock already published at {} but status output failed: {e}", path.display()))))
+}
+
+#[test]
+fn failed_status_identifies_published_lock() {
+    let error = report_lock(&mut [][..], std::path::Path::new("config.lock.yaml")).unwrap_err();
+    assert!(error.to_string().contains("already published at config.lock.yaml"));
 }
