@@ -73,6 +73,20 @@ jobs:
 on each repository where you verify those settings. If the token cannot see
 a declared setting such as `allow_merge_commit`, strict verification exits 2.
 
+Both inventory modes need these additional repository permissions on `GH_PAT`
+when the corresponding policy is configured.
+
+- For `release_protection`, grant **Actions read** on each protected private
+  repository for [environment](https://docs.github.com/en/rest/deployments/environments#get-an-environment)
+  and [OIDC subject](https://docs.github.com/en/rest/actions/oidc#get-the-customization-template-for-an-oidc-subject-claim-for-a-repository) checks.
+- For `default_labels`, grant **Issues read** or **Pull requests read** on
+  each eligible private repository so the diff can
+  [list labels](https://docs.github.com/en/rest/issues/labels#list-labels-for-a-repository).
+
+A denied read stops verified diff with exit 2. `--preserve-merge-settings`
+only changes how merge settings are handled. Permissions on `PR_PAT` apply
+only to publishing the PR.
+
 With the Contents read-only token in the [PAT guide](./pat-setup.md), replace
 both CLI lines below with these versions. Keep the exit handling and PR gate.
 This preserves the four merge settings in the file and excludes them from the
