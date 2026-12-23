@@ -118,19 +118,47 @@ fn verify_required_checks(local: &Repo, live: &Repo) -> AppResult<()> {
 
 fn verify_bypass_grants(source: &Config, live: &Config) -> AppResult<()> {
     let mut unreviewed = std::collections::BTreeSet::new();
-    let writes = |a: &Assignment| matches!(a.permission.as_str(), "push" | "maintain" | "admin");
-    for grant in live.assignments.iter().filter(|a| writes(a)) {
-        let matches = |a: &Assignment| {
-            grant.team.eq_ignore_ascii_case(&a.team) && grant.repo.eq_ignore_ascii_case(&a.repo)
-        };
-        let bypass = source.repos.iter().chain(&live.repos).any(|repo| {
-            repo.name.eq_ignore_ascii_case(&grant.repo)
-                && repo
-                    .required_checks_bypass
-                    .iter()
-                    .any(|b| b.team.eq_ignore_ascii_case(&grant.team))
+    let rank = |grant: &Assignment| match grant.permission.as_str() {
+        "admin" => 3,
+        "maintain" => 2,
+        "push" => 1,
+        _ => 0,
+    };
+    let roster = |cfg: &Config, name: &str| -> HashSet<String> {
+        cfg.teams
+            .iter()
+            .filter(|team| team.name.eq_ignore_ascii_case(name))
+            .flat_map(|team| &team.members)
+            .map(|login| login.to_ascii_lowercase())
+            .collect()
+    };
+    for grant in live.assignments.iter().filter(|a| rank(a) > 0) {
+        let reviewed = source.assignments.iter().any(|a| {
+            grant.team.eq_ignore_ascii_case(&a.team)
+                && grant.repo.eq_ignore_ascii_case(&a.repo)
+                && rank(a) >= rank(grant)
         });
-        if bypass && !source.assignments.iter().any(|a| matches(a) && writes(a)) {
+        // A reviewed grant can also become effective through a new member.
+        let mut affected = roster(live, &grant.team);
+        if reviewed {
+            let prior = roster(source, &grant.team);
+            affected.retain(|login| !prior.contains(login));
+            if affected.is_empty() {
+                continue;
+            }
+        }
+        let bypass = source
+            .repos
+            .iter()
+            .chain(&live.repos)
+            .filter(|repo| repo.name.eq_ignore_ascii_case(&grant.repo))
+            .flat_map(|repo| &repo.required_checks_bypass)
+            .any(|b| {
+                b.team.eq_ignore_ascii_case(&grant.team)
+                    || !affected.is_disjoint(&roster(live, &b.team))
+                    || !affected.is_disjoint(&roster(source, &b.team))
+            });
+        if bypass {
             unreviewed.insert(format!("{}/{}", grant.team, grant.repo));
         }
     }
@@ -139,6 +167,59 @@ fn verify_bypass_grants(source: &Config, live: &Config) -> AppResult<()> {
             "Unreviewed write access for bypass teams blocks import: {}",
             unreviewed.into_iter().collect::<Vec<_>>().join(", ")
         )));
+    }
+    Ok(())
+}
+
+fn verify_users(source: &Config, live: &Config) -> AppResult<()> {
+    for user in &source.users {
+        if !live
+            .users
+            .iter()
+            .any(|r| r.login.eq_ignore_ascii_case(&user.login))
+        {
+            return Err(AppError::GitHubApi(
+                "Missing user in import inventory".into(),
+            ));
+        }
+    }
+
+    if source.repos.iter().any(|r| r.release_protection.is_some()) {
+        for user in &live.users {
+            if user.role == "member" {
+                continue;
+            }
+            if user.role != "admin"
+                || !source
+                    .users
+                    .iter()
+                    .any(|u| u.login.eq_ignore_ascii_case(&user.login) && u.role == "admin")
+            {
+                return Err(AppError::Config(format!(
+                    "Unreviewed organization role for {} blocks release-protected import",
+                    user.login
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_archive_intent(source: &Config, live: &Config) -> AppResult<()> {
+    // Apply the exporter's actual retention rules to the observed inventory.
+    let mut retained = live.clone();
+    actions::preserve_declared_policy(&mut retained, Some(source));
+    for repo in &live.repos {
+        if archived(&repo.settings, &repo.name)? == Some(true)
+            && retained.repos.iter().any(|r| {
+                r.name == repo.name && r.settings.get(ARCHIVED) == Some(&Value::Bool(false))
+            })
+        {
+            return Err(AppError::Config(format!(
+                "Repo {}: retained unarchive intent blocks import",
+                repo.name
+            )));
+        }
     }
     Ok(())
 }
@@ -269,18 +350,7 @@ impl GitHubClient {
                 ));
             }
         }
-        for user in &source.users {
-            if !snapshot
-                .config
-                .users
-                .iter()
-                .any(|r| r.login.eq_ignore_ascii_case(&user.login))
-            {
-                return Err(AppError::GitHubApi(
-                    "Missing user in import inventory".into(),
-                ));
-            }
-        }
+        verify_users(source, &snapshot.config)?;
         // Assignment targets need not have a repos[] entry. A scoped token
         // can hide one from both inventories without returning an error.
         for assignment in &source.assignments {
@@ -320,6 +390,7 @@ impl GitHubClient {
             verify_required_checks(local, live)?;
             self.verify_import_actions(local, live, observed).await?;
         }
+        verify_archive_intent(source, &snapshot.config)?;
         Ok(snapshot)
     }
 
@@ -372,5 +443,76 @@ impl GitHubClient {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_members_require_review_for_grants_and_roster_changes() {
+        let mut source = Config::from_yaml_str(
+            "org: o
+teams: [{name: core, members: [Alice]}, {name: other, members: [alice]}]
+repos:
+- name: app
+  required_checks: [{context: A, app_id: 9}]
+  required_checks_bypass: [{team: core, mode: pull_request}]
+",
+            "test",
+        )
+        .unwrap();
+        let mut live = source.clone();
+        live.assignments.push(Assignment {
+            repo: "app".into(),
+            team: "other".into(),
+            permission: "push".into(),
+        });
+        assert!(verify_bypass_grants(&source, &live).is_err());
+        source.assignments.clone_from(&live.assignments);
+        verify_bypass_grants(&source, &live).unwrap();
+        source.teams[1].members.clear();
+        assert!(verify_bypass_grants(&source, &live).is_err());
+        live.teams[1].members = vec!["bob".into()];
+        verify_bypass_grants(&source, &live).unwrap();
+    }
+
+    #[test]
+    fn release_protection_requires_prior_owner_approval() {
+        let mut source = Config::from_yaml_str(release::tests::CONFIG, "test").unwrap();
+        let mut live = source.clone();
+        live.users.push(User {
+            login: "alice".into(),
+            role: "admin".into(),
+        });
+        assert!(verify_users(&source, &live).is_err());
+        source.users.push(User {
+            login: "Alice".into(),
+            role: "member".into(),
+        });
+        assert!(verify_users(&source, &live).is_err());
+        source.users[0].role = "admin".into();
+        verify_users(&source, &live).unwrap();
+    }
+
+    #[test]
+    fn retained_workflow_unarchive_is_not_importable() {
+        let source = Config::from_yaml_str(
+            "org: o
+repos:
+- name: app
+  actions: {default_workflow_permissions: read}
+  settings: {archived: false}
+",
+            "test",
+        )
+        .unwrap();
+        let mut live = source.clone();
+        verify_archive_intent(&source, &live).unwrap();
+        live.repos[0]
+            .settings
+            .insert(ARCHIVED.into(), Value::Bool(true));
+        assert!(verify_archive_intent(&source, &live).is_err());
     }
 }

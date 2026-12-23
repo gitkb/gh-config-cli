@@ -32,7 +32,7 @@ fn checked_lock_path(path: &str) -> AppResult<PathBuf> {
     // Resolve Unix symlinks and Windows DOS names alike. A first export
     // may not have a file yet, but a broken symlink is not a new config.
     match std::fs::canonicalize(path) {
-        Ok(full) => return Ok(lock_path(full.to_str().ok_or_else(invalid)?)),
+        Ok(full) => return Ok(lock_path(full)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if Path::new(path).is_symlink() {
                 return Err(invalid());
@@ -47,13 +47,28 @@ fn checked_lock_path(path: &str) -> AppResult<PathBuf> {
     Ok(lock_path(path))
 }
 
-fn lock_path(path: &str) -> PathBuf {
-    match path.rsplit_once('.') {
-        Some((stem, ext)) if ext.eq_ignore_ascii_case("yaml") => {
-            PathBuf::from(format!("{stem}.lock.{ext}"))
-        }
-        _ => PathBuf::from(format!("{path}.lock")),
+fn lock_path(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    // Path::extension treats a lone leading dot as part of the stem.
+    if let Some(name) = path
+        .file_name()
+        .filter(|name| name.eq_ignore_ascii_case(".yaml"))
+    {
+        let mut sibling = std::ffi::OsString::from(".lock");
+        sibling.push(name);
+        return path.with_file_name(sibling);
     }
+    if let Some(ext) = path
+        .extension()
+        .filter(|ext| ext.eq_ignore_ascii_case("yaml"))
+    {
+        let mut suffix = std::ffi::OsString::from("lock.");
+        suffix.push(ext);
+        return path.with_extension(suffix);
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    name.into()
 }
 
 fn plain_keys(value: &Value) -> AppResult<()> {
@@ -330,11 +345,37 @@ mod tests {
         assert_eq!(fs::read_to_string(lock).unwrap(), LOCK);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolved_parent_preserves_native_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join(std::ffi::OsStr::from_bytes(&[0xff]));
+        let target = native.join("config.YaMl");
+        assert_eq!(lock_path(&target), native.join("config.lock.YaMl"));
+        // APFS rejects non-UTF-8 directory entries. Exercise real path resolution on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            fs::create_dir(&native).unwrap();
+            fs::write(&target, "org: o").unwrap();
+            let alias = dir.path().join("config.yaml");
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            assert_eq!(
+                checked_lock_path(alias.to_str().unwrap()).unwrap(),
+                native.canonicalize().unwrap().join("config.lock.YaMl")
+            );
+        }
+    }
+
     #[test]
     fn lock_preserves_yaml_extension_case() {
         for ext in ["YAML", "yaml", "Yaml"] {
             assert_eq!(
-                lock_path(&format!("a.{ext}")),
+                lock_path(format!(".{ext}")),
+                PathBuf::from(format!(".lock.{ext}"))
+            );
+            assert_eq!(
+                lock_path(format!("a.{ext}")),
                 PathBuf::from(format!("a.lock.{ext}"))
             );
         }
