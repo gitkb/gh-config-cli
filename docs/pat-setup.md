@@ -29,6 +29,11 @@
 | Contents         | Read-only    | Fetch repo details                          |
 | Webhooks         | Read & Write | Manage webhooks                             |
 
+For [scheduled imports](./ci-examples.md#advanced-workflow-scheduled-diff-and-auto-pr)
+with Contents read-only, pass `--preserve-merge-settings` to both verified commands.
+Strict verification of merge settings requires Contents write on the affected
+repositories. Use a separate publication token for the config repository.
+
 ### Organization Permissions
 
 | Permission       | Access Level | Why                                         |

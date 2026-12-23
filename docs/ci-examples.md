@@ -7,7 +7,7 @@ Automate validation, syncing, and PR creation for your GitHub org configuration.
 ## Prerequisites
 
 - Store a **fine-grained PAT** with required permissions as a secret named `GH_PAT`.
-- The built-in `GITHUB_TOKEN` is used for creating PRs.
+- The scheduled example uses a separate `PR_PAT` for publication in the config repository.
 
 ---
 
@@ -68,6 +68,26 @@ jobs:
 
 ## Advanced Workflow: Scheduled Diff and Auto-PR
 
+**Inventory.** The strict commands below use `GH_PAT`. GitHub
+[requires Contents write to read merge settings](https://docs.github.com/en/rest/repos/repos#get-a-repository)
+on each repository where you verify those settings. If the token cannot see
+a declared setting such as `allow_merge_commit`, strict verification exits 2.
+
+With the Contents read-only token in the [PAT guide](./pat-setup.md), replace
+both CLI lines below with these versions. Keep the exit handling and PR gate.
+This preserves the four merge settings in the file and excludes them from the
+scheduled comparison. Have an authorized owner verify them separately.
+
+```bash
+"$HOME/bin/gh-config" diff config.yaml --for-import --preserve-merge-settings || result=$?
+"$HOME/bin/gh-config" sync-from-org config.yaml --org "$OWNER" --verified --preserve-merge-settings
+```
+
+**Publication.** Scope `PR_PAT` to the configuration repository with
+[Contents write and Pull requests write](https://github.com/peter-evans/create-pull-request#token)
+to push the update branch and open the PR. The workflow's `permissions` block
+controls the built-in checkout token only.
+
 ```yaml
 name: Check Diff and Create PR
 
@@ -77,8 +97,7 @@ on:
   workflow_dispatch: # Allow manual trigger
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   diff-and-pr:
@@ -121,7 +140,7 @@ jobs:
         if: success() && steps.diff.outputs.import == 'true' && steps.export.outcome == 'success'
         uses: peter-evans/create-pull-request@v7
         with:
-          token: ${{ secrets.GH_PAT }}
+          token: ${{ secrets.PR_PAT }}
           branch: auto-update-config
           title: "Auto-update config.yaml from GitHub state"
           body: "Verified differences detected. Review the config changes and the workflow log before merging."
@@ -137,7 +156,7 @@ jobs:
 
 - Go to **Settings > Secrets and variables > Actions**.
 - Add a new secret named `GH_PAT` with your fine-grained PAT.
-- The scheduled example uses `GH_PAT` for PR creation and requires a CLI build supporting both verification flags.
+- For the scheduled example, add `PR_PAT` as described above and install a CLI build supporting the selected verification flags.
 
 ---
 
