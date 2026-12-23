@@ -1595,6 +1595,10 @@ impl GitHubClient {
             let file_bypass = in_file.map(|r| r.required_checks_bypass.clone()).unwrap_or_default();
             let (required_checks, required_checks_bypass) = match self.read_require_ci(&name).await {
                 Ok(found) => {
+                    if mode != ImportMode::Ordinary && !file_checks.is_empty()
+                        && !found.as_ref().is_some_and(|rule| rule.standard) {
+                        return Err(AppError::Config(format!("Repo {name}: missing, inactive or nonstandard {REQUIRE_CI} ruleset blocks import")));
+                    }
                     // The file's order when it names the same checks, so regenerating doesn't reorder them.
                     let checks = match found.as_ref().map(|r| r.checks.clone()).unwrap_or_default() {
                         checks if same_checks(&checks, &file_checks) => file_checks,
@@ -2661,7 +2665,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_import_rejects_lost_checks_pins_and_wider_bypass() {
-        for case in ["missing","unpinned","repinned","always","new-team","match"] {
+        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","match"] {
             let mut server = mockito::Server::new_async().await;
             let mode = if case == "always" { "always" } else { "pull_request" };
             let team = if case == "new-team" { 8 } else { 7 };
@@ -2670,25 +2674,38 @@ mod tests {
                 held["rules"][0]["parameters"]["required_status_checks"][0]["integration_id"] =
                     json!(if case == "repinned" { 10 } else { 9 });
             }
+            if matches!(case,"evaluate" | "disabled") {
+                held["enforcement"] = json!(case);
+            }
+            if case == "nonstandard" {
+                held["rules"][0]["parameters"]["do_not_enforce_on_create"] = json!(true);
+            }
             let rules = if case == "missing" { vec![] } else { vec![held] };
-            let _mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",json!({}))],
+            let mut mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",json!({}))],
                 |_|json!([]), |_|Some(rules.clone())).await;
-            let yaml = "org: o\nrepos:\n- name: app\n  required_checks: [{context: A, app_id: 9}]\n  required_checks_bypass: [{team: core, mode: pull_request}]\n";
+            if case == "roster" {
+                mocks.remove(4).remove_async().await;
+                mocks.push(server.mock("GET","/orgs/o/teams/core/members?per_page=100")
+                    .with_body(r#"[{"login":"added"}]"#).create_async().await);
+            }
+            let yaml = "org: o\nteams: [{name: core, members: []}]\nrepos:\n- name: app\n  required_checks: [{context: A, app_id: 9}]\n  required_checks_bypass: [{team: core, mode: pull_request}]\n";
             let file = write_file(yaml);
             let path = file.path().to_str().unwrap();
             let source = Config::from_file_with_defaults(path,None).unwrap();
             let client = client(&server);
-            let diff = client.diff_for_import(&source).await;
-            let export = client.export_config(path,false,ImportMode::Verified).await;
-            if case == "match" {
-                diff.unwrap();
-                export.unwrap();
-                let output = Config::from_file_with_defaults(path,None).unwrap();
-                assert!(output.actions.is_none());
-                assert_eq!(output.repos[0].required_checks,source.repos[0].required_checks);
-            } else {
-                assert!(diff.is_err() && export.is_err(), "{case}");
-                assert_eq!(std::fs::read_to_string(path).unwrap(),yaml);
+            for mode in [ImportMode::Verified, ImportMode::PreserveMergeSettings] {
+                let diff = client.diff_with_mode(&source,mode).await;
+                let export = client.export_config(path,false,mode).await;
+                if case == "match" {
+                    diff.unwrap();
+                    export.unwrap();
+                    let output = Config::from_file_with_defaults(path,None).unwrap();
+                    assert!(output.actions.is_none());
+                    assert_eq!(output.repos[0].required_checks,source.repos[0].required_checks);
+                } else {
+                    assert!(diff.is_err() && export.is_err(), "{case}");
+                    assert_eq!(std::fs::read_to_string(path).unwrap(),yaml);
+                }
             }
         }
     }

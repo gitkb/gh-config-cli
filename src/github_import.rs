@@ -201,15 +201,29 @@ impl GitHubClient {
                 ));
             }
         }
+        let bypass_teams: HashSet<_> = source
+            .repos
+            .iter()
+            .flat_map(|repo| &repo.required_checks_bypass)
+            .map(|entry| entry.team.to_ascii_lowercase())
+            .collect();
         for team in &source.teams {
-            if !snapshot
+            let live = snapshot
                 .config
                 .teams
                 .iter()
-                .any(|r| r.name.eq_ignore_ascii_case(&team.name))
+                .find(|r| r.name.eq_ignore_ascii_case(&team.name))
+                .ok_or_else(|| AppError::GitHubApi("Missing team in import inventory".into()))?;
+            if bypass_teams.contains(&team.name.to_ascii_lowercase())
+                && live.members.iter().any(|login| {
+                    !team
+                        .members
+                        .iter()
+                        .any(|member| member.eq_ignore_ascii_case(login))
+                })
             {
-                return Err(AppError::GitHubApi(
-                    "Missing team in import inventory".into(),
+                return Err(AppError::Config(
+                    "Expanded bypass team roster blocks import".into(),
                 ));
             }
         }
