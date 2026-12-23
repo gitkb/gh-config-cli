@@ -508,6 +508,15 @@ state and repository Actions settings. Any other declared repository
 setting blocks automated import until it has a verified reader and export
 representation. On Windows, use filenames without trailing periods or spaces.
 
+GitHub [requires Contents write to view merge settings](https://docs.github.com/en/rest/repos/repos#get-a-repository).
+For scheduled jobs without that permission, add `--preserve-merge-settings`
+to **both** verified commands. This excludes merge, rebase, squash and auto-merge
+switches from comparison and import. Existing declarations remain exactly as
+configured, even explicit false values. New repositories receive no merge
+declarations. Review those switches with an authorized owner separately.
+Other verification requirements still apply, including team and user coverage.
+Unobservable default and per-repository branch protections block verified import.
+
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 
 `sync --dry-run` validates all security reads/selections before any write. It manages only named existing runner groups and admits only explicitly selected existing private repositories to repository-level runners. A repository's runner admission is removed before this tool publishes it; a failed removal stops publication. This ordering assumes no other writer changes runner admission between the command's preflight reads and publication. A separate dry-run does not lock live settings or reserve its result for a later sync. Keep runner access checks outside PR-editable workflows. These settings enforce GitHub admission; a third-party provisioner's separate installation scope and billing controls must also be restricted.

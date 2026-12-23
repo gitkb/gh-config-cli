@@ -29,6 +29,14 @@ fn checked_lock_path(path: &str) -> AppResult<PathBuf> {
             "Use a config path without trailing periods or spaces".into(),
         ));
     }
+    // An existing Windows file can also be opened via a DOS short name.
+    // Use the long name of the opened target for both lookup and creation.
+    #[cfg(windows)]
+    match std::fs::canonicalize(path) {
+        Ok(full) => return Ok(lock_path(full.to_str().ok_or_else(invalid)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(lock_path(path))
 }
 
@@ -271,6 +279,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn win32_aliases_cannot_select_a_second_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings-configuration.yaml");
+        fs::write(&file, input()).unwrap();
+        let expected = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("settings-configuration.lock.yaml");
+        assert_eq!(checked_lock_path(file.to_str().unwrap()).unwrap(), expected);
         for alias in ["settings.yaml.", "settings.yaml ", "settings.yaml. "] {
             assert!(checked_lock_path(alias).is_err());
             assert!(IdentityLock::load(alias).is_err());

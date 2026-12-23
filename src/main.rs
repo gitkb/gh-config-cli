@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use gh_config::config::Config;
 use gh_config::error::{self, AppResult};
-use gh_config::github::GitHubClient;
+use gh_config::github::{GitHubClient, ImportMode};
 use gh_config::github_app;
 use log::{error, info};
 use std::process;
@@ -43,6 +43,9 @@ enum OrgCommand {
         /// Full diff for automated import. Exit 2 on security drift or verification failure.
         #[arg(long, conflicts_with = "security_only")]
         for_import: bool,
+        /// Leave all merge switches under owner review when Contents write is unavailable
+        #[arg(long, requires = "for_import")]
+        preserve_merge_settings: bool,
     },
     /// Sync local config to GitHub
     Sync {
@@ -57,6 +60,9 @@ enum OrgCommand {
         /// Require complete inventory and matching security controls on this export
         #[arg(long)]
         verified: bool,
+        /// Leave all merge switches under owner review when Contents write is unavailable
+        #[arg(long, requires = "verified")]
+        preserve_merge_settings: bool,
         /// Path to the config file
         config: String,
         /// Dry run mode (no changes applied, only validation)
@@ -162,7 +168,7 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
             report_lock(std::io::stdout().lock(), &path)?;
             Ok(false)
         }
-        OrgCommand::Diff { config, security_only, for_import } => {
+        OrgCommand::Diff { config, security_only, for_import, preserve_merge_settings } => {
             info!("Starting gh-config-cli with command: diff, config: {}", config);
             let snapshot = Config::from_file_with_defaults(&config, None)?;
             if snapshot.org.trim().is_empty() {
@@ -171,6 +177,8 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
             let client = GitHubClient::new(token, &snapshot.org);
             if security_only {
                 client.diff_security_config(&snapshot).await
+            } else if preserve_merge_settings {
+                client.diff_with_mode(&snapshot, ImportMode::PreserveMergeSettings).await
             } else if for_import {
                 client.diff_for_import(&snapshot).await
             } else {
@@ -186,6 +194,7 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
         }
         OrgCommand::SyncFromOrg {
             verified,
+            preserve_merge_settings,
             config,
             dry_run,
             org,
@@ -194,8 +203,10 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
                 "Starting gh-config-cli with command: sync-from-org, config: {}",
                 config
             );
+            let mode = if preserve_merge_settings { ImportMode::PreserveMergeSettings }
+                else if verified { ImportMode::Verified } else { ImportMode::Ordinary };
             GitHubClient::new(token, &org)
-                .export_config(&config, dry_run, verified)
+                .export_config(&config, dry_run, mode)
                 .await?;
             Ok(false)
         }

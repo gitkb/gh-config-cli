@@ -47,6 +47,13 @@ const ACTIONS_SETTING_FIELDS: [(&str, &str); 6] = [
     (ACCESS_LEVEL, "/access"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Ordinary,
+    Verified,
+    PreserveMergeSettings,
+}
+
 struct UnfilteredConfig {
     config: Config,
     unread: Vec<String>,
@@ -189,26 +196,26 @@ fn require_ci_body(checks: &[RequiredCheck], bypass: &[BypassActor], held: Optio
 /// Reads a `Require CI` ruleset. A rule other than required status checks is refused: `sync` would drop it.
 fn parse_require_ci(repo: &str, ruleset: &serde_json::Value) -> AppResult<RequireCi> {
     let id = ruleset["id"].as_u64().ok_or_else(|| AppError::GitHubApi(format!("Repo {repo}: the `{REQUIRE_CI}` ruleset has no id")))?;
-    let rules = ruleset["rules"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let malformed = || AppError::GitHubApi(format!("Repo {repo}: malformed required status checks in {REQUIRE_CI}"));
+    let rules = ruleset["rules"].as_array().ok_or_else(malformed)?;
     if let Some(other) = rules.iter().map(|r| r["type"].as_str().unwrap_or("?")).find(|t| *t != REQUIRED_STATUS_CHECKS) {
         return Err(AppError::GitHubApi(format!(
             "Repo {repo}: its `{REQUIRE_CI}` ruleset also holds a `{other}` rule. gh-config owns that ruleset and would drop the rule: move the rule to another ruleset first."
         )));
     }
     let params = rules.first().map(|r| &r["parameters"]);
-    let checks = params
-        .and_then(|p| p["required_status_checks"].as_array())
-        .map(|checks| {
-            checks
-                .iter()
-                .filter_map(|c| {
-                    let context = c["context"].as_str()?.to_string();
-                    Some(RequiredCheck { context, app_id: c["integration_id"].as_u64() })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let checks: Vec<RequiredCheck> = checks;
+    if rules.len() > 1 { return Err(malformed()); }
+    let mut checks = Vec::new();
+    if let Some(params) = params {
+        for row in params["required_status_checks"].as_array().ok_or_else(malformed)? {
+            let context = row["context"].as_str().filter(|name| !name.trim().is_empty() && !name.chars().any(char::is_control)).ok_or_else(malformed)?;
+            let app_id = match row.get("integration_id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_u64().filter(|id| *id > 0).ok_or_else(malformed)?),
+            };
+            checks.push(RequiredCheck { context: context.into(), app_id });
+        }
+    }
     if let Some(dup) = checks.iter().enumerate().find_map(|(j, c)| checks.iter().take(j).any(|x| x.context == c.context).then_some(&c.context)) {
         return Err(AppError::GitHubApi(format!(
             "Repo {repo}: its `{REQUIRE_CI}` ruleset requires `{dup}` twice (from different apps). A config names a check once, so gh-config would drop one: change the ruleset first."
@@ -612,10 +619,17 @@ impl GitHubClient {
     async fn read_require_ci(&self, repo: &str) -> AppResult<Option<RequireCi>> {
         let list = format!("{}/repos/{}/{}/rulesets?includes_parents=false&per_page=100", self.api_url, self.org, repo);
         let rulesets: Vec<RulesetSummary> = self.get_all(&list).await?;
-        let Some(found) = rulesets.into_iter().find(|r| r.name == REQUIRE_CI) else { return Ok(None) };
+        let mut matching = rulesets.into_iter().filter(|r| r.name == REQUIRE_CI);
+        let Some(found) = matching.next() else { return Ok(None) };
+        if matching.next().is_some() {
+            return Err(AppError::GitHubApi(format!("Repo {repo}: ambiguous {REQUIRE_CI} rulesets")));
+        }
         let url = format!("{}/repos/{}/{}/rulesets/{}", self.api_url, self.org, repo, found.id);
         let ruleset: serde_json::Value = serde_json::from_str(&self.get(&url).await?.text().await?)
             .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", url)))?;
+        if ruleset["id"].as_u64() != Some(found.id) || ruleset["name"] != REQUIRE_CI {
+            return Err(AppError::GitHubApi(format!("Repo {repo}: conflicting {REQUIRE_CI} identity")));
+        }
         parse_require_ci(repo, &ruleset).map(Some)
     }
 
@@ -1007,7 +1021,8 @@ impl GitHubClient {
     async fn get_team_members(&self, team_slug: &str) -> AppResult<HashSet<String>> {
         let url = format!("{}/orgs/{}/teams/{}/members?per_page=100", self.api_url, self.org, team_slug);
         let members: Vec<serde_json::Value> = self.get_all(&url).await?;
-        Ok(members.iter().filter_map(|m| m["login"].as_str().map(String::from)).collect())
+        members.iter().map(|m| m["login"].as_str().filter(|s| !s.is_empty()).map(String::from)
+            .ok_or_else(|| AppError::GitHubApi("Invalid team member login".into()))).collect()
     }
 
     ///
@@ -1215,11 +1230,12 @@ impl GitHubClient {
     }
 
     pub async fn generate_config_and_write(&self, config_path: &str, dry_run: bool) -> AppResult<()> {
-        self.export_config(config_path, dry_run, false).await
+        self.export_config(config_path, dry_run, ImportMode::Ordinary).await
     }
 
     /// Recheck the exact inventory being exported, independently of an earlier diff.
-    pub async fn export_config(&self, config_path: &str, dry_run: bool, verified: bool) -> AppResult<()> {
+    pub async fn export_config(&self, config_path: &str, dry_run: bool, mode: ImportMode) -> AppResult<()> {
+        let verified = mode != ImportMode::Ordinary;
         info!("Generating config from GitHub org: {}", self.org);
         // What the file records for this org stays, so regenerating never changes who is on the default webhook.
         let (file, lock) = match Config::load_with_lock(config_path, None) {
@@ -1238,7 +1254,7 @@ impl GitHubClient {
         }
         let snapshot = if verified {
             let source = file.as_ref().ok_or_else(|| AppError::Config("Verified import requires an existing config for this organization".into()))?;
-            self.verified_import_snapshot(source).await?
+            self.verified_import_snapshot(source, mode).await?
         } else {
             self.generate_unfiltered_config_from_org(file.as_ref()).await?
         };
@@ -1418,10 +1434,10 @@ impl GitHubClient {
     /// Also returns what couldn't be read and so is the file's, not GitHub's (a repo's webhook, ...), and what
     /// couldn't be read and isn't in the file, so the config doesn't record it.
     async fn generate_unfiltered_config_from_org(&self, file: Option<&Config>) -> AppResult<UnfilteredConfig> {
-        self.read_import_inventory(file, false).await
+        self.read_import_inventory(file, ImportMode::Ordinary).await
     }
 
-    async fn read_import_inventory(&self, file: Option<&Config>, verified: bool) -> AppResult<UnfilteredConfig> {
+    async fn read_import_inventory(&self, file: Option<&Config>, mode: ImportMode) -> AppResult<UnfilteredConfig> {
         let mut default_webhook = file
             .and_then(|file| file.default_webhook.clone())
             .map(|wh| WebhookConfig { events: sorted(&wh.events), ..wh });
@@ -1482,8 +1498,8 @@ impl GitHubClient {
             let detail_archive = archived(&full_settings, &name)?;
             let detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
             let evidence = actions::detail_visibility(&name, &full_settings)?;
-            if verified {
-                import::verify_merge_settings(&name, in_file, &full_settings)?;
+            if mode != ImportMode::Ordinary {
+                import::verify_merge_settings(&name, in_file, &full_settings, mode)?;
             }
             let mut settings = RepoSettings::new();
             // Only include settings we typically manage
@@ -1500,6 +1516,9 @@ impl GitHubClient {
                 }
             }
 
+            if mode == ImportMode::PreserveMergeSettings {
+                import::retain_merge_settings(&mut settings, in_file);
+            }
             let archive = actions::reconcile_archive(&name, inventory_archive, detail_archive)?;
             if archive.is_none() {unread.push(format!("{name} (archive state)"));}
             if archive == Some(true) {settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true));}
@@ -1836,15 +1855,16 @@ impl GitHubClient {
 
     /// Diff the same parsed snapshot that selected the client's organization.
     pub async fn diff_config(&self, local_config: &Config) -> AppResult<bool> {
-        self.diff_impl(local_config, false).await
+        self.diff_with_mode(local_config, ImportMode::Ordinary).await
     }
 
     /// Only a verified ordinary difference may trigger automated import.
     pub async fn diff_for_import(&self, local_config: &Config) -> AppResult<bool> {
-        self.diff_impl(local_config, true).await
+        self.diff_with_mode(local_config, ImportMode::Verified).await
     }
 
-    async fn diff_impl(&self, local_config: &Config, for_import: bool) -> AppResult<bool> {
+    pub async fn diff_with_mode(&self, local_config: &Config, mode: ImportMode) -> AppResult<bool> {
+        let for_import = mode != ImportMode::Ordinary;
         let validated = Config::from_yaml_str(
             &serde_yaml::to_string(local_config)?,
             "parsed diff configuration",
@@ -1856,7 +1876,7 @@ impl GitHubClient {
         check_archived(local_config)?;
         check_access_levels(local_config)?;
         let (snapshot, release_drift) = if for_import {
-            (self.verified_import_snapshot(local_config).await?, Vec::new())
+            (self.verified_import_snapshot(local_config, mode).await?, Vec::new())
         } else {
             let preflight = if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
                 self.plan_actions_policy(local_config).await?.3
@@ -2627,6 +2647,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn malformed_checks_cannot_be_dropped_or_silently_unpinned() {
+        let mut held = require_ci(7, &["Unit"]);
+        for invalid in [json!({}), json!(null), json!([{}]), json!([{"context":false}]),
+            json!([{"context":" "}]), json!([{"context":"Unit","integration_id":"42"}]),
+            json!([{"context":"Unit","integration_id":0}]), json!([{"context":"Unit","integration_id":-9}])] {
+            held["rules"][0]["parameters"]["required_status_checks"] = invalid;
+            assert!(parse_require_ci("repo", &held).is_err());
+        }
+        held["rules"][0]["parameters"]["required_status_checks"] =
+            json!([{"context":"A"},{"context":"B","integration_id":null},{"context":"C","integration_id":42}]);
+        let parsed = parse_require_ci("repo", &held).unwrap();
+        assert_eq!(parsed.checks.iter().map(|c| c.app_id).collect::<Vec<_>>(), vec![None,None,Some(42)]);
+    }
+
+    #[tokio::test]
+    async fn restricted_token_preserves_only_reviewed_merge_switches() {
+        let mut server = mockito::Server::new_async().await;
+        let _mocks = mock_org_full(&mut server, &[("app",json!({}))], |_| json!([]), |_| Some(vec![])).await;
+        let file = write_file("org: o\nrepos:\n- name: app\n  settings: {allow_auto_merge: false, allow_merge_commit: true}\n");
+        let path = file.path().to_str().unwrap();
+        let mode = ImportMode::PreserveMergeSettings;
+        let client = client(&server);
+        client.export_config(path, false, mode).await.unwrap();
+        let config = Config::from_file_with_defaults(path,None).unwrap();
+        assert_eq!(config.repos[0].settings.len(),2);
+        assert_eq!(config.repos[0].settings["allow_auto_merge"].as_bool(),Some(false));
+        assert_eq!(config.repos[0].settings["allow_merge_commit"].as_bool(),Some(true));
+        assert!(!client.diff_with_mode(&config,mode).await.unwrap());
+    }
+
     #[tokio::test]
     async fn verified_import_requires_observed_boolean_before_eliding_auto_merge() {
         for fields in [json!({}),json!({"allow_auto_merge":"false"}),json!({"allow_auto_merge":false})] {
@@ -2639,7 +2690,7 @@ mod tests {
             let source = Config::from_file_with_defaults(path,None).unwrap();
             let client = client(&server);
             let diff = client.diff_for_import(&source).await;
-            let export = client.export_config(path,false,true).await;
+            let export = client.export_config(path,false,ImportMode::Verified).await;
             let saved = std::fs::read_to_string(path).unwrap();
             if observed {
                 assert!(diff.unwrap());
@@ -2657,6 +2708,9 @@ mod tests {
     async fn verified_import_refuses_scoped_inventory_failed_detail_and_actions_drift() {
         for (scenario, reason) in [
             ("missing", "missing or renamed"),
+            ("team", "Missing team"),
+            ("user", "Missing user"),
+            ("defaults", "Default branch protections"),
             ("assignment", "Missing assignment target"),
             ("unsupported", "without a verified export representation"),
             ("detail", "Cannot read repository settings"),
@@ -2688,6 +2742,12 @@ mod tests {
                 _ => "allow_merge_commit: false",
             };
             let mut yaml = format!("org: o\nrepos:\n- name: app\n  settings: {{{setting}}}\n");
+            match scenario {
+                "team" => yaml.push_str("teams: [{name: hidden, members: []}]\n"),
+                "user" => yaml.push_str("users: [{login: invited, role: member}]\n"),
+                "defaults" => yaml.push_str("default_branch_protections: [{pattern: main, enforce_admins: true, allow_deletions: false, allow_force_pushes: false}]\n"),
+                _ => {}
+            }
             if scenario == "assignment" {
                 yaml.push_str("assignments: [{repo: hidden, team: core, permission: push}]\n");
             }
@@ -2696,7 +2756,7 @@ mod tests {
             let source = Config::from_file_with_defaults(path,None).unwrap();
             let client = client(&server);
             let diff = client.diff_for_import(&source).await.unwrap_err();
-            let export = client.export_config(path,false,true).await.unwrap_err();
+            let export = client.export_config(path,false,ImportMode::Verified).await.unwrap_err();
             for error in [diff,export] {
                 assert!(error.to_string().contains(reason),"{scenario}: {error}");
             }

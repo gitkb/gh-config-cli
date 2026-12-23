@@ -22,22 +22,38 @@ pub(super) fn normalize_policy(cfg: &mut Config) {
     }
 }
 
+const MERGE_FIELDS: [&str; 4] = [
+    "allow_merge_commit",
+    "allow_squash_merge",
+    "allow_rebase_merge",
+    ALLOW_AUTO_MERGE,
+];
+
+pub(super) fn retain_merge_settings(settings: &mut RepoSettings, declared: Option<&Repo>) {
+    for key in MERGE_FIELDS {
+        settings.remove(key);
+        if let Some(value) = declared.and_then(|r| r.settings.get(key)) {
+            settings.insert(key.to_owned(), value.clone());
+        }
+    }
+}
+
 // Check detail values before the reader compacts observed defaults.
 pub(super) fn verify_merge_settings(
     name: &str,
     declared: Option<&Repo>,
     details: &RepoSettings,
+    mode: ImportMode,
 ) -> AppResult<()> {
-    const MERGE_FIELDS: [&str; 4] = [
-        "allow_merge_commit",
-        "allow_squash_merge",
-        "allow_rebase_merge",
-        ALLOW_AUTO_MERGE,
-    ];
     if let Some(local) = declared {
         // Extensible settings are writable, but only a subset have an
         // authoritative reader and a corresponding export representation.
         for key in local.settings.keys() {
+            if MERGE_FIELDS.contains(&key.as_str()) && !local.settings[key].is_bool() {
+                return Err(AppError::Config(format!(
+                    "Repo {name}: invalid merge setting"
+                )));
+            }
             if !MERGE_FIELDS.contains(&key.as_str())
                 && key != ARCHIVED
                 && !ACTIONS_SETTING_FIELDS.iter().any(|(field, _)| key == field)
@@ -52,6 +68,9 @@ pub(super) fn verify_merge_settings(
                 "Repo {name}: branch protections cannot be verified for import"
             )));
         }
+    }
+    if mode == ImportMode::PreserveMergeSettings {
+        return Ok(());
     }
     for key in MERGE_FIELDS {
         match details.get(key) {
@@ -71,7 +90,13 @@ impl GitHubClient {
     pub(super) async fn verified_import_snapshot(
         &self,
         source: &Config,
+        mode: ImportMode,
     ) -> AppResult<UnfilteredConfig> {
+        if !source.default_branch_protections.is_empty() {
+            return Err(AppError::Config(
+                "Default branch protections cannot be verified for import".into(),
+            ));
+        }
         let (plan, unmanaged, _, observations) = self.plan_actions_policy(source).await?;
         if !plan.is_empty() || !unmanaged.is_empty() {
             return Err(AppError::Config(
@@ -85,7 +110,7 @@ impl GitHubClient {
             ));
         }
 
-        let mut snapshot = self.read_import_inventory(Some(source), true).await?;
+        let mut snapshot = self.read_import_inventory(Some(source), mode).await?;
         actions::merge_imported_repository_observations(
             &mut snapshot.repository_observations,
             observations,
@@ -112,6 +137,30 @@ impl GitHubClient {
             if !names.insert(repo.name.to_ascii_lowercase()) {
                 return Err(AppError::GitHubApi(
                     "Duplicate repository in import inventory".into(),
+                ));
+            }
+        }
+        for team in &source.teams {
+            if !snapshot
+                .config
+                .teams
+                .iter()
+                .any(|r| r.name.eq_ignore_ascii_case(&team.name))
+            {
+                return Err(AppError::GitHubApi(
+                    "Missing team in import inventory".into(),
+                ));
+            }
+        }
+        for user in &source.users {
+            if !snapshot
+                .config
+                .users
+                .iter()
+                .any(|r| r.login.eq_ignore_ascii_case(&user.login))
+            {
+                return Err(AppError::GitHubApi(
+                    "Missing user in import inventory".into(),
                 ));
             }
         }
