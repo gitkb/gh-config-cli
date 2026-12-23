@@ -13,6 +13,8 @@
 mod actions;
 #[path = "github_release.rs"]
 mod release;
+#[path = "github_import.rs"]
+mod import;
 #[path = "github_identity.rs"]
 pub(crate) mod identity;
 
@@ -550,6 +552,9 @@ impl GitHubClient {
         }
         let repo_json: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| AppError::GitHubApi(format!("Failed to parse response from {}", full_url)))?;
+        if !repo_json.is_object() {
+            return Err(AppError::GitHubApi(format!("Expected repository details from {full_url}")));
+        }
         // Convert to serde_yaml::Value for consistency with config
         let repo_yaml: serde_yaml::Value = serde_yaml::to_value(repo_json)
             .map_err(|e| AppError::GitHubApi(format!("Failed to convert repo JSON to YAML: {}", e)))?;
@@ -1210,6 +1215,11 @@ impl GitHubClient {
     }
 
     pub async fn generate_config_and_write(&self, config_path: &str, dry_run: bool) -> AppResult<()> {
+        self.export_config(config_path, dry_run, false).await
+    }
+
+    /// Recheck the exact inventory being exported, independently of an earlier diff.
+    pub async fn export_config(&self, config_path: &str, dry_run: bool, verified: bool) -> AppResult<()> {
         info!("Generating config from GitHub org: {}", self.org);
         // What the file records for this org stays, so regenerating never changes who is on the default webhook.
         let (file, lock) = match Config::load_with_lock(config_path, None) {
@@ -1226,9 +1236,18 @@ impl GitHubClient {
             check_archived(file)?;
             check_access_levels(file)?;
         }
-        let UnfilteredConfig { mut config, mut unread, unrecorded, repository_observations, workflow_observations, .. } = self.generate_unfiltered_config_from_org(file.as_ref()).await?;
+        let snapshot = if verified {
+            let source = file.as_ref().ok_or_else(|| AppError::Config("Verified import requires an existing config for this organization".into()))?;
+            self.verified_import_snapshot(source).await?
+        } else {
+            self.generate_unfiltered_config_from_org(file.as_ref()).await?
+        };
+        let UnfilteredConfig { mut config, mut unread, unrecorded, repository_observations, workflow_observations, .. } = snapshot;
         let canonical_file = self.canonicalize_export_policy(&config, file.as_ref(), &mut unread, &repository_observations).await?;
         self.verify_export_transfer_scope(canonical_file.as_ref(), &repository_observations, &workflow_observations).await?;
+        if verified && !unread.is_empty() {
+            return Err(AppError::Config("Unresolved policy during verified export".into()));
+        }
         actions::preserve_declared_policy(&mut config, canonical_file.as_ref());
         if !unread.is_empty() {
             println!("Declarations preserved for unresolved live state: {}", unread.join(", "));
@@ -1450,40 +1469,29 @@ impl GitHubClient {
             let inventory_archive = repo.get("archived").map(|value| value.as_bool().ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed inventory archive state")))).transpose()?;
             let in_file = file.and_then(|file| file.repos.iter().find(|r| r.name.eq_ignore_ascii_case(&name)));
             let release = in_file.and_then(|r| r.release_protection.as_ref());
-            let mut detail_evidence = (None, None);
-            let mut detail_archive = None;
-            let mut detail_id = None;
-            let mut settings = match self.get_repo_settings(&name).await {
-                Ok(full_settings) => {
-                    self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
-                    if let Some(policy) = release {
-                        release::verify_detail(self, &name, policy, &full_settings)?;
-                    }
-                    detail_archive = archived(&full_settings, &name)?;
-                    detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
-                    let evidence = actions::detail_visibility(&name, &full_settings)?;
-                    detail_evidence = (evidence.0, evidence.1.map(str::to_string));
-                    let mut manageable_settings = RepoSettings::new();
-                    // Only include settings we typically manage
-                    let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
-                    for key in managed_keys {
-                         if let Some(value) = full_settings.get(key) {
-                             manageable_settings.insert(key.to_string(), value.clone());
-                         }
-                    }
-                    // Like `archived: false`, a default isn't written.
-                    for (key, default) in omitted_defaults() {
-                        if let Some(value) = full_settings.get(key).filter(|v| **v != default) {
-                            manageable_settings.insert(key.to_string(), value.clone());
-                        }
-                    }
-                     manageable_settings
+            let full_settings = self.get_repo_settings(&name).await.map_err(|e|
+                AppError::GitHubApi(format!("Cannot read repository settings for {name}: {e}")))?;
+            self.verify_repository_detail_identity(&name, repo.get("id").and_then(|v| v.as_u64()), &full_settings)?;
+            if let Some(policy) = release {
+                release::verify_detail(self, &name, policy, &full_settings)?;
+            }
+            let detail_archive = archived(&full_settings, &name)?;
+            let detail_id = full_settings.get("id").map(|value| value.as_u64().filter(|id| *id > 0).ok_or_else(|| AppError::GitHubApi(format!("Repo {name}: malformed detail repository identity")))).transpose()?;
+            let evidence = actions::detail_visibility(&name, &full_settings)?;
+            let mut settings = RepoSettings::new();
+            // Only include settings we typically manage
+            let managed_keys = ["allow_merge_commit", "allow_squash_merge", "allow_rebase_merge"];
+            for key in managed_keys {
+                if let Some(value) = full_settings.get(key) {
+                    settings.insert(key.to_string(), value.clone());
                 }
-                Err(e) => {
-                   error!("Failed to fetch settings for repo {}: {}", name, e);
-                    RepoSettings::new() // Return empty settings on error
+            }
+            // Like `archived: false`, a default isn't written.
+            for (key, default) in omitted_defaults() {
+                if let Some(value) = full_settings.get(key).filter(|v| **v != default) {
+                    settings.insert(key.to_string(), value.clone());
                 }
-            };
+            }
 
             let archive = actions::reconcile_archive(&name, inventory_archive, detail_archive)?;
             if archive.is_none() {unread.push(format!("{name} (archive state)"));}
@@ -1493,7 +1501,7 @@ impl GitHubClient {
             }
             let visibility = actions::reconcile_visibility(&name,
                 (repo.get("private").and_then(|v| v.as_bool()), repo.get("visibility").and_then(|v| v.as_str())),
-                (detail_evidence.0, detail_evidence.1.as_deref()))?;
+                evidence)?;
             if !matches!(visibility.as_deref(), Some("public" | "private" | "internal")) {
                 return Err(AppError::GitHubApi(format!("Repo {name}: cannot verify live repository visibility for export/diff")));
             }
@@ -1627,7 +1635,7 @@ impl GitHubClient {
         for member in members_json {
             let login = member["login"].as_str().ok_or_else(|| AppError::GitHubApi("Missing member login".to_string()))?.to_string();
             let role_response = self.get_user_membership(&login).await?;
-            let role = role_response.unwrap_or("member".to_string()); // Default to member if fetch fails? Or error?
+            let role = role_response.ok_or_else(|| AppError::GitHubApi(format!("Missing membership for listed user {login}")))?;
             users.push(User { login, role });
         }
 
@@ -1840,22 +1848,18 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
-        let preflight = if for_import || local_config.repos.iter().any(|r| r.release_protection.is_some()) {
-            let (plan, unmanaged, _, observations) = self.plan_actions_policy(local_config).await?;
-            if for_import && (!plan.is_empty() || !unmanaged.is_empty()) {
-                return Err(AppError::Config("Actions security drift blocks import. Run diff --security-only for details.".into()));
-            }
-            observations
-        } else { std::collections::BTreeMap::new() };
-        let release_drift = self.release_plan(local_config).await?;
-        if for_import && !release_drift.is_empty() {
-            return Err(AppError::Config("Release drift blocks import. Run diff --security-only for details.".into()));
-        }
-
-        // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
-        // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
-        let UnfilteredConfig { config: github_config, mut unread, access_observations, mut repository_observations, .. } = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
-        actions::merge_imported_repository_observations(&mut repository_observations, preflight)?;
+        let (snapshot, release_drift) = if for_import {
+            (self.verified_import_snapshot(local_config).await?, Vec::new())
+        } else {
+            let preflight = if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
+                self.plan_actions_policy(local_config).await?.3
+            } else { std::collections::BTreeMap::new() };
+            let release_drift = self.release_plan(local_config).await?;
+            let mut snapshot = self.generate_unfiltered_config_from_org(Some(local_config)).await?;
+            actions::merge_imported_repository_observations(&mut snapshot.repository_observations, preflight)?;
+            (snapshot, release_drift)
+        };
+        let UnfilteredConfig { config: github_config, mut unread, access_observations, .. } = snapshot;
 
         // GitHub's side holds the file's `default_labels`, so the YAML below never differs on them: what sync would
         // write to each repo's labels is listed on its own. A repo GitHub lacks gets none.
@@ -1900,7 +1904,7 @@ impl GitHubClient {
                     remote.settings.remove("private");
                     remote.settings.insert("visibility".into(), serde_yaml::Value::String(live));
                 }
-                if actions::has_actions_settings(local) {
+                if !for_import && actions::has_actions_settings(local) {
                     let mut request = local.clone();
                     if request.settings.contains_key(ACCESS_LEVEL) {
                         if let Some(observed) = access_observations.get(&remote.name.to_ascii_lowercase()) {
@@ -1918,9 +1922,9 @@ impl GitHubClient {
                             unread.push(format!("{} (Actions settings)", local.name));
                         }
                     }
-                    if let Some(value) = local.settings.get_mut("patterns_allowed") {
-                        *value = actions::checked_actions_setting(&local.name, "patterns_allowed", value)?;
-                    }
+                }
+                if let Some(value) = local.settings.get_mut("patterns_allowed") {
+                    *value = actions::checked_actions_setting(&local.name, "patterns_allowed", value)?;
                 }
             }
         }
@@ -1928,16 +1932,8 @@ impl GitHubClient {
         if diff_local_config.actions.is_none() {
             diff_github_config.actions = None;
         }
-        for cfg in [&mut diff_local_config, &mut diff_github_config] {
-            if let Some(policy) = cfg.actions.as_mut().and_then(|a| a.self_hosted_runners.as_mut()) {
-                for name in &mut policy.selected_repositories { name.make_ascii_lowercase(); }
-                policy.selected_repositories.sort();
-            }
-            if let Some(groups) = cfg.runner_groups.as_mut() {
-                groups.sort_by(|a, b| a.name.cmp(&b.name));
-                for group in groups { group.selected_workflows.sort(); }
-            }
-        }
+        import::normalize_policy(&mut diff_local_config);
+        import::normalize_policy(&mut diff_github_config);
         // Required checks and their bypass list are sets: their order means nothing.
         for repo in diff_local_config.repos.iter_mut().chain(diff_github_config.repos.iter_mut()) {
             repo.required_checks.sort();
@@ -2621,6 +2617,52 @@ mod tests {
             let err = client(&server).generate_config_and_write(path, false).await.unwrap_err();
             assert!(err.to_string().contains("release repository") || err.to_string().contains("Release repository") || err.to_string().contains("repository identity"),"{err}");
             assert_eq!(std::fs::read_to_string(path).unwrap(),original);
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_import_refuses_scoped_inventory_failed_detail_and_actions_drift() {
+        for (scenario, reason) in [
+            ("missing", "missing or renamed"),
+            ("detail", "Cannot read repository settings"),
+            ("sharing", "Actions drift in settings.access_level"),
+            ("enabled", "Actions drift in settings.enabled"),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            let (name, extra) = match scenario {
+                "missing" => ("other", json!({})),
+                "sharing" => ("app", json!({"private":true,"visibility":"private","access_level":"organization"})),
+                _ => ("app",json!({})),
+            };
+            let mut mocks = mock_org_full(&mut server, &[(name,extra)], |_| json!([]), |_| Some(vec![])).await;
+            let setting = match scenario {
+                "sharing" => "access_level: none",
+                "enabled" => {
+                    mocks.push(server.mock("GET","/repos/o/app/actions/permissions")
+                        .with_body(r#"{"enabled":true}"#).create_async().await);
+                    "enabled: false"
+                }
+                "detail" => {
+                    mocks.remove(4).remove_async().await;
+                    mocks.push(server.mock("GET","/repos/o/app").with_status(403).create_async().await);
+                    "allow_merge_commit: false"
+                }
+                _ => "allow_merge_commit: false",
+            };
+            let yaml = format!("org: o\nrepos:\n- name: app\n  settings: {{{setting}}}\n");
+            let file = write_file(&yaml);
+            let path = file.path().to_str().unwrap();
+            let source = Config::from_file_with_defaults(path,None).unwrap();
+            let client = client(&server);
+            let diff = client.diff_for_import(&source).await.unwrap_err();
+            let export = client.export_config(path,false,true).await.unwrap_err();
+            for error in [diff,export] {
+                assert!(error.to_string().contains(reason),"{scenario}: {error}");
+            }
+            if scenario == "detail" {
+                assert!(client.generate_config_and_write(path,false).await.is_err());
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(),yaml);
         }
     }
 

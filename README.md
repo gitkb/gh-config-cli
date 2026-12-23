@@ -496,7 +496,13 @@ repos:
 For automated imports use `gh-config diff config.yaml --for-import`. Exit 0
 means no change. Only exit 1 permits an import. Security or release drift,
 unresolved managed state and verification errors exit 2. Stop on any other
-failure. This mode checks the policies during the full diff.
+failure. This mode checks the policies during the full diff. Follow exit 1
+with `gh-config sync-from-org config.yaml --org OWNER --verified`. This
+rechecks the actual export snapshot before writing. Both commands require
+exact coverage of the configured repository names and matching declared
+Actions settings, including access levels. A missing repo can mean a scoped
+token. Resolve visibility or remove a confirmed deletion in a separate
+reviewed change. Failed repository detail reads stop all exports.
 
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 

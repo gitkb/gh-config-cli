@@ -1,0 +1,159 @@
+//! Shared checks for automated diff and the subsequent export. An earlier clean
+//! diff is never evidence for the new observations used to write the file.
+use super::*;
+use serde_yaml::Value;
+
+pub(super) fn normalize_policy(cfg: &mut Config) {
+    if let Some(policy) = cfg
+        .actions
+        .as_mut()
+        .and_then(|a| a.self_hosted_runners.as_mut())
+    {
+        for name in &mut policy.selected_repositories {
+            name.make_ascii_lowercase();
+        }
+        policy.selected_repositories.sort();
+    }
+    if let Some(groups) = cfg.runner_groups.as_mut() {
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        for group in groups {
+            group.selected_workflows.sort();
+        }
+    }
+}
+
+impl GitHubClient {
+    pub(super) async fn verified_import_snapshot(
+        &self,
+        source: &Config,
+    ) -> AppResult<UnfilteredConfig> {
+        let (plan, unmanaged, _, observations) = self.plan_actions_policy(source).await?;
+        if !plan.is_empty() || !unmanaged.is_empty() {
+            return Err(AppError::Config(
+                "Actions security drift blocks import. Run diff --security-only for details."
+                    .into(),
+            ));
+        }
+        if !self.release_plan(source).await?.is_empty() {
+            return Err(AppError::Config(
+                "Release drift blocks import. Run diff --security-only for details.".into(),
+            ));
+        }
+
+        let mut snapshot = self
+            .generate_unfiltered_config_from_org(Some(source))
+            .await?;
+        actions::merge_imported_repository_observations(
+            &mut snapshot.repository_observations,
+            observations,
+        )?;
+        if !snapshot.unread.is_empty() {
+            return Err(AppError::GitHubApi(format!(
+                "Unresolved live state blocks import: {}",
+                snapshot.unread.join(", ")
+            )));
+        }
+        // The full read can differ from preflight. Compare this snapshot as well.
+        let mut intended = source.clone();
+        normalize_policy(&mut intended);
+        normalize_policy(&mut snapshot.config);
+        if (intended.actions.is_some() && intended.actions != snapshot.config.actions)
+            || intended.runner_groups != snapshot.config.runner_groups
+        {
+            return Err(AppError::Config(
+                "Observed organization security drift blocks import".into(),
+            ));
+        }
+        let mut names = HashSet::new();
+        for repo in &snapshot.config.repos {
+            if !names.insert(repo.name.to_ascii_lowercase()) {
+                return Err(AppError::GitHubApi(
+                    "Duplicate repository in import inventory".into(),
+                ));
+            }
+        }
+        for local in &source.repos {
+            let live = snapshot
+                .config
+                .repos
+                .iter_mut()
+                .find(|r| r.name == local.name)
+                .ok_or_else(|| {
+                    AppError::GitHubApi(format!(
+                        "Repo {}: missing or renamed in import inventory",
+                        local.name
+                    ))
+                })?;
+            for key in [
+                "allow_merge_commit",
+                "allow_squash_merge",
+                "allow_rebase_merge",
+            ] {
+                if local.settings.contains_key(key)
+                    && !live.settings.get(key).is_some_and(Value::is_bool)
+                {
+                    return Err(AppError::GitHubApi(format!(
+                        "Repo {}: incomplete or invalid {key} observation",
+                        local.name
+                    )));
+                }
+            }
+            let observed = snapshot
+                .access_observations
+                .get(&local.name.to_ascii_lowercase());
+            self.verify_import_actions(local, live, observed).await?;
+        }
+        Ok(snapshot)
+    }
+
+    async fn verify_import_actions(
+        &self,
+        local: &Repo,
+        live: &mut Repo,
+        access: Option<&Option<String>>,
+    ) -> AppResult<()> {
+        if live.actions != local.actions {
+            return Err(AppError::Config(format!(
+                "Repo {}: workflow permission drift blocks import",
+                local.name
+            )));
+        }
+        if !actions::has_actions_settings(local) {
+            return Ok(());
+        }
+        let mut request = local.clone();
+        let public = live.visibility.as_deref() == Some("public");
+        // Reuse the authoritative access observation, including an explicit "none"
+        // normally omitted from an export. Never substitute a retained declaration.
+        if request.settings.contains_key(ACCESS_LEVEL) {
+            if let Some(observed) = access {
+                let level = observed.as_ref().ok_or_else(|| {
+                    AppError::GitHubApi(format!("Repo {}: unread Actions access level", local.name))
+                })?;
+                request.settings.remove(ACCESS_LEVEL);
+                live.settings
+                    .insert(ACCESS_LEVEL.into(), Value::String(level.clone()));
+            }
+        }
+        live.settings.extend(
+            self.read_declared_actions_settings(
+                &request,
+                public,
+                actions::ActionsSettingsRead::Verify,
+            )
+            .await?,
+        );
+        for (key, _) in ACTIONS_SETTING_FIELDS {
+            if let Some(desired) = local.settings.get(key) {
+                let normalized = actions::checked_actions_setting(&local.name, key, desired)?;
+                if live.settings.get(key) != Some(&normalized) {
+                    return Err(AppError::Config(format!(
+                        "Repo {}: Actions drift in settings.{key} blocks import",
+                        local.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}

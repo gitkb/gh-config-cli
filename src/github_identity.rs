@@ -190,6 +190,8 @@ impl GitHubClient {
     pub async fn lock_release_identities(token: &str, path: &str) -> AppResult<PathBuf> {
         let raw = read_config_yaml(File::open(path)?, path)?;
         let config = Config::for_discovery(raw, path)?;
+        super::check_archived(&config)?;
+        super::check_access_levels(&config)?;
         Self::new(token, &config.org)
             .create_identity_lock(config, path)
             .await
@@ -343,6 +345,24 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, AppError::Config(_)));
         assert!(error.to_string().contains("unknown_top_level"));
+        for (settings, expected) in [
+            ("enabled: 'true'", "settings.enabled"),
+            ("archived: 'true'", "release_protection"),
+        ] {
+            fs::write(
+                path,
+                input().replace(
+                    "  visibility:",
+                    &format!("  settings: {{{settings}}}\n  visibility:"),
+                ),
+            )
+            .unwrap();
+            let error = GitHubClient::lock_release_identities("unused", path)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, AppError::Config(_)));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
         assert!(!lock_path(path).exists());
     }
 

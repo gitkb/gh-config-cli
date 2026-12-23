@@ -54,6 +54,9 @@ enum OrgCommand {
     },
     /// Generate config from a GitHub org and write to file
     SyncFromOrg {
+        /// Require complete inventory and matching security controls on this export
+        #[arg(long)]
+        verified: bool,
         /// Path to the config file
         config: String,
         /// Dry run mode (no changes applied, only validation)
@@ -182,6 +185,7 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
             Ok(false)
         }
         OrgCommand::SyncFromOrg {
+            verified,
             config,
             dry_run,
             org,
@@ -191,7 +195,7 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
                 config
             );
             GitHubClient::new(token, &org)
-                .generate_config_and_write(&config, dry_run)
+                .export_config(&config, dry_run, verified)
                 .await?;
             Ok(false)
         }
