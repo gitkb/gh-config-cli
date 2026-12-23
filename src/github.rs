@@ -11,6 +11,8 @@
 
 #[path = "github_actions.rs"]
 mod actions;
+#[path = "github_release.rs"]
+mod release;
 
 use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
@@ -1280,6 +1282,10 @@ impl GitHubClient {
              for repo in &repos {
                  yaml_content.push_str(&format!("- name: {}\n", serde_yaml::to_string(&repo.name)?.trim()));
 
+                 if let Some(policy) = &repo.release_protection {
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("release_protection", policy)]))?;
+                     for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
+                 }
                  if let Some(settings) = &repo.actions {
                      let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", settings)]))?;
                      for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
@@ -1561,6 +1567,7 @@ impl GitHubClient {
             };
 
             repos.push(Repo {
+                release_protection: in_file.and_then(|r| r.release_protection.clone()),
                 actions: None,
                 name,
                 settings,
@@ -1635,6 +1642,11 @@ impl GitHubClient {
     }
 
     pub async fn sync(&mut self, config_path: &str, dry_run: bool) -> AppResult<()> {
+        self.sync_with_release_token(config_path, dry_run, None).await
+    }
+
+    /// Optionally use a narrower installation token for release controls.
+    pub async fn sync_with_release_token(&mut self, config_path: &str, dry_run: bool, token: Option<&str>) -> AppResult<()> {
         let config = crate::config::Config::from_file_with_defaults(config_path, None)?;
         self.org = config.org.clone(); // Set org from config
         check_archived(&config)?;
@@ -1662,6 +1674,8 @@ impl GitHubClient {
             bypass_actors(&self.org, repo, &teams)?;
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
+        let release_client = token.map(|t| GitHubClient::new(t, &self.org));
+        release_client.as_ref().unwrap_or(self).sync_release(&config, dry_run).await?;
         let creation_admission = actions_plan.2.clone();
         let repository_observations = actions_plan.3.clone();
         let pending_actions = self.apply_actions_policy(actions_plan, dry_run).await?;
@@ -1783,6 +1797,7 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
+        let release_drift = self.release_plan(local_config).await?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---
         // What isn't in the file and couldn't be read isn't compared: the file doesn't manage it.
@@ -1933,7 +1948,8 @@ impl GitHubClient {
             }
         }
 
-        if !has_diffs && unread.is_empty() && label_drift.is_empty() {
+        for change in &release_drift { println!("Release drift: would {}", change.describe()); }
+        if !has_diffs && unread.is_empty() && label_drift.is_empty() && release_drift.is_empty() {
             println!("No differences found between full GitHub org state and local config.");
         } else if has_diffs {
             println!("Differences found between full GitHub org state and local config:");
@@ -1953,7 +1969,7 @@ impl GitHubClient {
         if !unread.is_empty() {
             println!("Unresolved live state (unread settings or effective policy drift): {}", unread.join(", "));
         }
-        Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty())
+        Ok(has_diffs || !unread.is_empty() || !label_drift.is_empty() || !release_drift.is_empty())
     }
 }
 
@@ -2534,6 +2550,20 @@ mod tests {
         let start = yaml.find(&format!("- name: {name}\n")).expect("repo in output");
         let rest = &yaml[start + 1..];
         &yaml[start..start + 1 + rest.find("\n- ").unwrap_or(rest.len())]
+    }
+
+    #[tokio::test]
+    async fn sync_from_org_preserves_declared_release_protection() {
+        let mut server = mockito::Server::new_async().await;
+        let repos = [("app", json!({"private":true,"visibility":"private","id":42}))];
+        let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
+        let file = write_file(super::release::tests::CONFIG);
+        let path = file.path().to_str().unwrap();
+        client(&server).generate_config_and_write(path, false).await.unwrap();
+        let imported = Config::from_file_with_defaults(path, None).unwrap();
+        let policy = imported.repos[0].release_protection.as_ref().unwrap();
+        assert_eq!(policy.repository_id,42);
+        assert_eq!(policy.environments,["test","signing"]);
     }
 
     #[tokio::test]

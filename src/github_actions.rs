@@ -518,6 +518,7 @@ pub(super) fn requires_existing_security_scope(
     Ok(observed
         .values()
         .any(|known| known.declared.eq_ignore_ascii_case(&repo.name))
+        || repo.release_protection.is_some()
         || repo.actions.as_ref().is_some_and(|p| p.is_managed())
         || config
             .actions
@@ -1526,8 +1527,9 @@ impl GitHubClient {
         let mut selected_ids = Vec::new();
         // One complete inventory supplies current privacy and archive state. Missing
         // entries never imply permission to admit or create a repository.
-        let needs_inventory = desired_admission
-            .is_some_and(|p| !p.selected_repositories.is_empty())
+        let needs_inventory = config.repos.iter().any(|r| r.release_protection.is_some())
+            || desired_admission
+                .is_some_and(|p| !p.selected_repositories.is_empty())
             || config
                 .actions
                 .as_ref()
@@ -2316,7 +2318,11 @@ impl GitHubClient {
             "parsed security configuration",
         )?;
         let (plan, unmanaged, _, _) = self.plan_actions_policy(&config).await?;
-        let drift = !plan.is_empty() || !unmanaged.is_empty();
+        let release = self.release_plan(&config).await?;
+        let drift = !plan.is_empty() || !unmanaged.is_empty() || !release.is_empty();
+        for change in release {
+            println!("Release drift: would {}", change.describe());
+        }
         for warning in unmanaged {
             println!("{warning}");
         }
@@ -2889,7 +2895,8 @@ pub(super) fn preserve_declared_policy(config: &mut Config, file: Option<&Config
     // A declaration for a repository not created yet (or deleted remotely) is
     // still security intent. Do not drop the entire entry while exporting live state.
     for declared in file.repos.iter().filter(|r| {
-        r.actions.as_ref().is_some_and(|a| a.is_managed())
+        r.release_protection.is_some()
+            || r.actions.as_ref().is_some_and(|a| a.is_managed())
             || retain_transfers && r.settings.contains_key("new_owner")
             || has_policy_dependency(file, r)
             || file

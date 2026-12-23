@@ -492,3 +492,49 @@ repos:
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 
 `sync --dry-run` validates all security reads/selections before any write. It manages only named existing runner groups and admits only explicitly selected existing private repositories to repository-level runners. A repository's runner admission is removed before this tool publishes it; a failed removal stops publication. This ordering assumes no other writer changes runner admission between the command's preflight reads and publication. A separate dry-run does not lock live settings or reserve its result for a later sync. Keep runner access checks outside PR-editable workflows. These settings enforce GitHub admission; a third-party provisioner's separate installation scope and billing controls must also be restricted.
+
+### Release protection for private repositories
+
+Declare this optional block under an existing private repo. Verify the numeric
+IDs with `gh api repos/OWNER/REPO --jq '[.id,.owner.id]'`. Check **all** OIDC
+consumers before adoption because GitHub changes the entire repo's subject.
+
+```yaml
+repos:
+- name: app
+  visibility: private
+  release_protection:
+    repository_id: 42
+    owner_id: 12
+    tag_ruleset: Release tags
+    tag_prefix: v
+    branch: main
+    tag_pattern: v*.*.*
+    environments: [test, signing]
+    oidc_subject: [repo, context, event_name, workflow_ref]
+```
+
+This policy protects creation, updates and deletion of every tag beginning
+with the configured prefix. Only organization admins bypass those rules.
+Each declared environment admits one branch and version tags matching the
+prefix plus `*.*.*`. These are globs. The release workflow must validate
+numeric versions and commit ancestry. The ordered subject binds the repository,
+environment, event and workflow ref. Separate cloud policies must restrict
+the permitted subjects and audience.
+
+`diff` and `diff --security-only` check live state. `sync-from-org` preserves
+explicit intent. `sync --dry-run` previews the same plan as `sync`. Missing
+controls are added, with the subject last. Existing matches require no writes.
+Apply reads back the result. If interrupted, inspect the live controls and
+retry. Conflicting rules, unexpected refs, hidden bypasses, incomplete
+inventories and different custom subjects require operator review. Existing
+reviewers and unrelated rulesets stay untouched. Removing the block leaves
+the live protections in place. Manage changes to the approved baseline
+through a separate reviewed migration.
+
+Reading requires repository Actions read and visibility into the ruleset's
+bypass list, which may require Administration write. Applying needs repository
+Administration and Actions write. For sync, set `GH_CONFIG_RELEASE_TOKEN` to
+an installation token restricted to the declared release repos to avoid
+giving the normal sync token Actions write. Without it sync uses its regular
+token. Diff always uses the regular token.

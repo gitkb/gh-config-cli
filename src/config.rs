@@ -78,6 +78,8 @@ pub struct Repo {
     /// Repository workflow-token defaults. Absent: leave them alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actions: Option<WorkflowSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_protection: Option<crate::release::ReleaseProtection>,
     #[serde(default)]
     pub visibility: Option<String>,
     /// Whether the repo gets the config's `default_webhook`. Being listed alone connects nothing.
@@ -484,6 +486,9 @@ impl Config {
                 })
             })?;
         for (index, repo) in config.repos.iter_mut().enumerate() {
+            if let Some(policy) = &repo.release_protection {
+                policy.validate(&config.org, repo)?;
+            }
             if repo.actions.is_some() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{index}]: do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions")));
             }
