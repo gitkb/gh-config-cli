@@ -86,6 +86,63 @@ pub(super) fn verify_merge_settings(
     Ok(())
 }
 
+fn verify_required_checks(local: &Repo, live: &Repo) -> AppResult<()> {
+    if local.required_checks.is_empty() {
+        return Ok(());
+    }
+    for required in &local.required_checks {
+        let matches = live.required_checks.iter().any(|check| {
+            check.context == required.context
+                && (required.app_id.is_none() || required.app_id == check.app_id)
+        });
+        if !matches {
+            return Err(AppError::Config(format!(
+                "Repo {}: required check missing or application pin changed",
+                local.name
+            )));
+        }
+    }
+    for bypass in &live.required_checks_bypass {
+        if !local.required_checks_bypass.iter().any(|allowed| {
+            allowed.team == bypass.team
+                && (allowed.mode == BypassMode::Always || allowed.mode == bypass.mode)
+        }) {
+            return Err(AppError::Config(format!(
+                "Repo {}: broader required-check bypass blocks import",
+                local.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn built_in(permission: &str) -> bool {
+    matches!(
+        permission,
+        "admin" | "maintain" | "push" | "triage" | "pull"
+    )
+}
+
+pub(super) fn verify_team_role(role: Option<&str>, level: Option<&str>) -> AppResult<()> {
+    let Some(level) = level else {
+        return Err(AppError::GitHubApi(
+            "Missing team repository permission".into(),
+        ));
+    };
+    let reported = match role {
+        Some("read") => "pull",
+        Some("write") => "push",
+        Some(role) => role,
+        None => level,
+    };
+    if !built_in(reported) || reported != level {
+        return Err(AppError::GitHubApi(
+            "Custom or conflicting team repository role blocks import".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl GitHubClient {
     pub(super) async fn verified_import_snapshot(
         &self,
@@ -132,6 +189,10 @@ impl GitHubClient {
                 "Observed organization security drift blocks import".into(),
             ));
         }
+        // An unmanaged default must stay unmanaged even if another field triggers export.
+        if source.actions.is_none() {
+            snapshot.config.actions = None;
+        }
         let mut names = HashSet::new();
         for repo in &snapshot.config.repos {
             if !names.insert(repo.name.to_ascii_lowercase()) {
@@ -167,6 +228,11 @@ impl GitHubClient {
         // Assignment targets need not have a repos[] entry. A scoped token
         // can hide one from both inventories without returning an error.
         for assignment in &source.assignments {
+            if !built_in(&assignment.permission) {
+                return Err(AppError::Config(
+                    "Custom team repository role blocks import".into(),
+                ));
+            }
             if !names.contains(&assignment.repo.to_ascii_lowercase())
                 || !snapshot
                     .config
@@ -194,6 +260,7 @@ impl GitHubClient {
             let observed = snapshot
                 .access_observations
                 .get(&local.name.to_ascii_lowercase());
+            verify_required_checks(local, live)?;
             self.verify_import_actions(local, live, observed).await?;
         }
         Ok(snapshot)

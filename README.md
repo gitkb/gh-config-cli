@@ -516,6 +516,9 @@ configured, even explicit false values. New repositories receive no merge
 declarations. Review those switches with an authorized owner separately.
 Other verification requirements still apply, including team and user coverage.
 Unobservable default and per-repository branch protections block verified import.
+Verified imports also reject custom team roles, lost required checks, changed
+explicit application pins and broader bypass permissions. They leave undeclared
+organization Actions defaults unmanaged.
 
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
 

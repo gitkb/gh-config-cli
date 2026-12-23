@@ -368,6 +368,7 @@ struct MembershipResponse {
 #[derive(Debug, Deserialize)]
 struct TeamRepoResponse {
     name: String,
+    role_name: Option<String>,
     permissions: PermissionDetails,
 }
 
@@ -1669,6 +1670,9 @@ impl GitHubClient {
         for team in &teams {
             let team_repos = self.get_team_repos(&team.name).await?;
             for repo in team_repos {
+                if mode != ImportMode::Ordinary {
+                    import::verify_team_role(repo.role_name.as_deref(),repo.permissions.level())?;
+                }
                 if let Some(permission) = repo.permissions.level() {
                     assignments.push(Assignment {
                         repo: repo.name.clone(),
@@ -2648,6 +2652,48 @@ mod tests {
     }
 
     #[test]
+    fn verified_roles_refuse_custom_and_contradictory_evidence() {
+        assert!(import::verify_team_role(Some("auditor"),Some("pull")).is_err());
+        assert!(import::verify_team_role(Some("write"),Some("pull")).is_err());
+        assert!(import::verify_team_role(Some("read"),Some("pull")).is_ok());
+        assert!(import::verify_team_role(Some("write"),Some("push")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn verified_import_rejects_lost_checks_pins_and_wider_bypass() {
+        for case in ["missing","unpinned","repinned","always","new-team","match"] {
+            let mut server = mockito::Server::new_async().await;
+            let mode = if case == "always" { "always" } else { "pull_request" };
+            let team = if case == "new-team" { 8 } else { 7 };
+            let mut held = require_a_with(5,Some(json!([{"actor_type":"Team","actor_id":team,"bypass_mode":mode}])));
+            if case != "unpinned" {
+                held["rules"][0]["parameters"]["required_status_checks"][0]["integration_id"] =
+                    json!(if case == "repinned" { 10 } else { 9 });
+            }
+            let rules = if case == "missing" { vec![] } else { vec![held] };
+            let _mocks = mock_org_with_teams(&mut server,&[("core",7),("other",8)], &[("app",json!({}))],
+                |_|json!([]), |_|Some(rules.clone())).await;
+            let yaml = "org: o\nrepos:\n- name: app\n  required_checks: [{context: A, app_id: 9}]\n  required_checks_bypass: [{team: core, mode: pull_request}]\n";
+            let file = write_file(yaml);
+            let path = file.path().to_str().unwrap();
+            let source = Config::from_file_with_defaults(path,None).unwrap();
+            let client = client(&server);
+            let diff = client.diff_for_import(&source).await;
+            let export = client.export_config(path,false,ImportMode::Verified).await;
+            if case == "match" {
+                diff.unwrap();
+                export.unwrap();
+                let output = Config::from_file_with_defaults(path,None).unwrap();
+                assert!(output.actions.is_none());
+                assert_eq!(output.repos[0].required_checks,source.repos[0].required_checks);
+            } else {
+                assert!(diff.is_err() && export.is_err(), "{case}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(),yaml);
+            }
+        }
+    }
+
+    #[test]
     fn malformed_checks_cannot_be_dropped_or_silently_unpinned() {
         let mut held = require_ci(7, &["Unit"]);
         for invalid in [json!({}), json!(null), json!([{}]), json!([{"context":false}]),
@@ -2672,6 +2718,7 @@ mod tests {
         let client = client(&server);
         client.export_config(path, false, mode).await.unwrap();
         let config = Config::from_file_with_defaults(path,None).unwrap();
+        assert!(config.actions.is_none());
         assert_eq!(config.repos[0].settings.len(),2);
         assert_eq!(config.repos[0].settings["allow_auto_merge"].as_bool(),Some(false));
         assert_eq!(config.repos[0].settings["allow_merge_commit"].as_bool(),Some(true));
@@ -2712,6 +2759,7 @@ mod tests {
             ("user", "Missing user"),
             ("defaults", "Default branch protections"),
             ("assignment", "Missing assignment target"),
+            ("role", "Custom team repository role"),
             ("unsupported", "without a verified export representation"),
             ("detail", "Cannot read repository settings"),
             ("sharing", "Actions drift in settings.access_level"),
@@ -2724,7 +2772,7 @@ mod tests {
                 "sharing" => ("app", json!({"private":true,"visibility":"private","access_level":"organization"})),
                 _ => ("app",json!({})),
             };
-            let teams: &[(&str, u64)] = if scenario == "assignment" { &[("core",1)] } else { &[] };
+            let teams: &[(&str, u64)] = if matches!(scenario, "assignment" | "role") { &[("core",1)] } else { &[] };
             let mut mocks = mock_org_with_teams(&mut server, teams, &[(name,extra)], |_| json!([]), |_| Some(vec![])).await;
             let setting = match scenario {
                 "sharing" => "access_level: none",
@@ -2743,6 +2791,7 @@ mod tests {
             };
             let mut yaml = format!("org: o\nrepos:\n- name: app\n  settings: {{{setting}}}\n");
             match scenario {
+                "role" => yaml.push_str("assignments: [{repo: app, team: core, permission: auditor}]\n"),
                 "team" => yaml.push_str("teams: [{name: hidden, members: []}]\n"),
                 "user" => yaml.push_str("users: [{login: invited, role: member}]\n"),
                 "defaults" => yaml.push_str("default_branch_protections: [{pattern: main, enforce_admins: true, allow_deletions: false, allow_force_pushes: false}]\n"),
