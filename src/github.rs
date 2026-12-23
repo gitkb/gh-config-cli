@@ -635,8 +635,13 @@ impl GitHubClient {
     }
 
     /// The org's teams as `(slug, id)`.
-    async fn team_ids(&self) -> AppResult<Vec<(String, u64)>> {
+    async fn team_ids(&self, verified: bool) -> AppResult<Vec<(String, u64)>> {
         let teams: Vec<serde_json::Value> = self.get_all(&format!("{}/orgs/{}/teams?per_page=100", self.api_url, self.org)).await?;
+        // GitHub includes child members in the parent roster. Our flat model
+        // cannot distinguish those inherited memberships from direct grants.
+        if verified && teams.iter().any(|team| team.get("parent") != Some(&serde_json::Value::Null)) {
+            return Err(AppError::Config("Nested or unknown team hierarchy blocks verified import".into()));
+        }
         teams
             .iter()
             .map(|t| match (t["slug"].as_str(), t["id"].as_u64()) {
@@ -1277,7 +1282,8 @@ impl GitHubClient {
         // (Ensure this part uses the full, unfiltered config)
 
          let mut yaml_content = String::new();
-         yaml_content.push_str(&format!("org: {}\n\n", config.org));
+         yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("org", &config.org)]))?);
+         yaml_content.push('\n');
          if let Some(actions) = &config.actions {
              yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("actions", actions)]))?);
              yaml_content.push('\n');
@@ -1290,18 +1296,8 @@ impl GitHubClient {
          // Add assignments (sorted)
          let mut assignments = config.assignments;
          assignments.sort_by(|a, b| a.team.cmp(&b.team).then(a.repo.cmp(&b.repo)));
-         if !assignments.is_empty() {
-              yaml_content.push_str("assignments:\n");
-              for assignment in &assignments {
-                  yaml_content.push_str(&format!(
-                      "- repo: {}\n  team: {}\n  permission: {}\n",
-                      assignment.repo, assignment.team, assignment.permission
-                  ));
-              }
-              yaml_content.push_str("\n");
-         } else {
-             yaml_content.push_str("assignments: []\n\n");
-         }
+         yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("assignments", &assignments)]))?);
+         yaml_content.push('\n');
 
          // Add default webhook if present
          if let Some(default_webhook) = &config.default_webhook {
@@ -1391,11 +1387,8 @@ impl GitHubClient {
          let mut users = config.users;
          users.sort_by(|a, b| a.login.cmp(&b.login));
          if !users.is_empty() {
-             yaml_content.push_str("users:\n");
-             for user in &users {
-                 yaml_content.push_str(&format!("- login: {}\n  role: {}\n", user.login, user.role));
-             }
-             yaml_content.push_str("\n");
+             yaml_content.push_str(&serde_yaml::to_string(&std::collections::BTreeMap::from([("users", &users)]))?);
+             yaml_content.push('\n');
          }
 
          // Never replace a config with one that wouldn't load: every later command, this one included, would refuse it.
@@ -1464,7 +1457,7 @@ impl GitHubClient {
                 kept
             }
         };
-        let team_ids = self.team_ids().await?;
+        let team_ids = self.team_ids(mode != ImportMode::Ordinary).await?;
         let repo_url = format!("{}/orgs/{}/repos?per_page=100", self.api_url, self.org);
         let repo_json: Vec<serde_json::Value> = self.get_all(&repo_url).await?;
         let mut admission_inventory = if file.and_then(|file| file.actions.as_ref()).is_some_and(|actions| actions.self_hosted_runners.is_some() || actions.approval_policy.is_some()) {
@@ -1745,7 +1738,7 @@ impl GitHubClient {
         // Teams come before repos, so a repo's bypass list may name a team this config adds. Every bypass list is
         // checked before the first write; a team still to be created stands in with id 0 until it exists.
         let gated = config.repos.iter().any(|r| !r.required_checks.is_empty());
-        let mut teams = if gated { self.team_ids().await? } else { Vec::new() };
+        let mut teams = if gated { self.team_ids(false).await? } else { Vec::new() };
         let adds: Vec<(String, u64)> = config.teams.iter().filter(|t| !teams.iter().any(|(slug, _)| *slug == t.name)).map(|t| (t.name.clone(), 0)).collect();
         teams.extend(adds.iter().cloned());
         for repo in &config.repos {
@@ -1766,7 +1759,7 @@ impl GitHubClient {
             self.create_team(team, dry_run).await?;
         }
         if gated && !adds.is_empty() && !dry_run {
-            teams = self.team_ids().await?;
+            teams = self.team_ids(false).await?;
         }
         for repo in &config.repos {
             // --- Add logging just before the failing call ---
@@ -2544,7 +2537,7 @@ mod tests {
         hooks: impl Fn(&str) -> serde_json::Value,
         rulesets: impl Fn(&str) -> Option<Vec<serde_json::Value>>,
     ) -> Vec<mockito::Mock> {
-        let team_list: Vec<_> = teams.iter().map(|(slug, id)| json!({"slug": slug, "name": slug, "id": id})).collect();
+        let team_list: Vec<_> = teams.iter().map(|(slug, id)| json!({"slug": slug, "name": slug, "id": id, "parent": null})).collect();
         let mut mocks = vec![
             server.mock("GET", "/orgs/o/teams?per_page=100").with_body(json!(team_list).to_string()).create_async().await,
             // GitHub's defaults for a new org, plus a field a config doesn't hold. Second: a test removes it by index.
@@ -2671,6 +2664,54 @@ mod tests {
         assert!(import::verify_team_role(Some("write"),Some("pull")).is_err());
         assert!(import::verify_team_role(Some("read"),Some("pull")).is_ok());
         assert!(import::verify_team_role(Some("write"),Some("push")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn verified_import_refuses_nested_teams_and_roundtrips_scalar_names() {
+        for nested in [true, false] {
+            let mut server = mockito::Server::new_async().await;
+            let mut mocks = mock_org_with_teams(&mut server, &[("true",7)], &[("null", json!({}))],
+                |_|json!([]), |_|Some(vec![])).await;
+            if nested {
+                mocks.remove(0).remove_async().await;
+                mocks.push(server.mock("GET","/orgs/o/teams?per_page=100")
+                    .with_body(r#"[{"slug":"true","id":7,"parent":null},{"slug":"child","id":8,"parent":{"id":7}}]"#)
+                    .create_async().await);
+            } else {
+                mocks.remove(5).remove_async().await;
+                mocks.remove(2).remove_async().await;
+                mocks.push(server.mock("GET","/orgs/o/teams/true/repos?per_page=100")
+                    .with_body(r#"[{"name":"null","role_name":"read","permissions":{"pull":true,"push":false,"admin":false}}]"#)
+                    .create_async().await);
+                mocks.push(server.mock("GET","/orgs/o/members?per_page=100")
+                    .with_body(r#"[{"login":"null"}]"#).create_async().await);
+                mocks.push(server.mock("GET","/orgs/o/memberships/null")
+                    .with_body(r#"{"role":"member"}"#).create_async().await);
+            }
+            let client = client(&server);
+            for mode in [ImportMode::Verified, ImportMode::PreserveMergeSettings] {
+                let yaml = "org: o\nrepos: []\n";
+                let file = write_file(yaml);
+                let path = file.path().to_str().unwrap();
+                let input = Config::from_file_with_defaults(path,None).unwrap();
+                let diff = client.diff_with_mode(&input,mode).await;
+                let export = client.export_config(path,false,mode).await;
+                if nested {
+                    for result in [diff.unwrap_err(), export.unwrap_err()] {
+                        assert!(result.to_string().contains("team hierarchy"));
+                    }
+                    assert_eq!(std::fs::read_to_string(path).unwrap(),yaml);
+                } else {
+                    assert!(diff.unwrap());
+                    export.unwrap();
+                    let saved = Config::from_file_with_defaults(path,None).unwrap();
+                    assert_eq!(saved.users[0].login, "null");
+                    assert_eq!(saved.assignments[0].team, "true");
+                    assert_eq!(saved.assignments[0].repo, "null");
+                    assert!(!client.diff_with_mode(&saved,mode).await.unwrap());
+                }
+            }
+        }
     }
 
     #[tokio::test]

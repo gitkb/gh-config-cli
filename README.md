@@ -521,7 +521,9 @@ Verified imports also reject custom team roles, lost required checks, changed
 explicit application pins, inactive managed rulesets and broader bypass permissions,
 including new members or write grants through overlapping teams. Organization
 owners must already have a reviewed admin role. Both snapshots must have unique
-users, team names and team/repository pairs, ignoring case.
+users, team names and team/repository pairs, ignoring case. Verified imports
+require an explicit null parent for every team because a flat roster cannot
+represent inherited membership.
 The active `Require CI` ruleset must cover the observed default branch through
 `~DEFAULT_BRANCH`, `~ALL` or an exact branch ref. Exclusions must be literal
 branch refs that leave the default branch covered. Wildcard exclusions require
