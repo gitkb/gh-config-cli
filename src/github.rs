@@ -13,6 +13,8 @@
 mod actions;
 #[path = "github_release.rs"]
 mod release;
+#[path = "github_identity.rs"]
+pub(crate) mod identity;
 
 use crate::config::{Assignment, BypassMode, CheckBypass, Config, Label, OrgActions, Repo, RepoSettings, RequiredCheck, Team, User, WebhookConfig};
 use crate::error::{AppError, AppResult};
@@ -1210,9 +1212,14 @@ impl GitHubClient {
     pub async fn generate_config_and_write(&self, config_path: &str, dry_run: bool) -> AppResult<()> {
         info!("Generating config from GitHub org: {}", self.org);
         // What the file records for this org stays, so regenerating never changes who is on the default webhook.
-        let file = match Config::from_file_with_defaults(config_path, None) {
-            Ok(file) => Some(file).filter(|file| file.org.eq_ignore_ascii_case(&self.org)),
-            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+        let (file, lock) = match Config::load_with_lock(config_path, None) {
+            Ok((file, lock)) => {
+                if lock.is_some() && file.org != self.org {
+                    return Err(AppError::Config("Cannot import another organization over a locked config".into()));
+                }
+                (Some(file).filter(|file| file.org.eq_ignore_ascii_case(&self.org)), lock)
+            },
+            Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => (None, identity::IdentityLock::load(config_path)?),
             Err(e) => return Err(e),
         };
         if let Some(file) = file.as_ref() {
@@ -1283,7 +1290,11 @@ impl GitHubClient {
                  yaml_content.push_str(&format!("- name: {}\n", serde_yaml::to_string(&repo.name)?.trim()));
 
                  if let Some(policy) = &repo.release_protection {
-                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("release_protection", policy)]))?;
+                     let mut value = serde_yaml::to_value(policy)?;
+                     if lock.is_some() {
+                         identity::omit_pins(&mut value)?;
+                     }
+                     let block = serde_yaml::to_string(&std::collections::BTreeMap::from([("release_protection", value)]))?;
                      for line in block.lines() { yaml_content.push_str(&format!("  {line}\n")); }
                  }
                  if let Some(settings) = &repo.actions {
@@ -1352,7 +1363,7 @@ impl GitHubClient {
          }
 
          // Never replace a config with one that wouldn't load: every later command, this one included, would refuse it.
-        let validated = Config::from_yaml_str(&yaml_content, config_path)
+        let validated = identity::validate_export(&yaml_content, config_path, lock.as_ref())
             .and_then(|validated| {
                 check_archived(&validated)?;
                 check_access_levels(&validated)?;
@@ -1364,7 +1375,11 @@ impl GitHubClient {
                 ))
             })?;
          if dry_run {
-             let preview = serde_yaml::to_string(&config_for_display(&validated))?;
+             let mut display = serde_yaml::to_value(config_for_display(&validated))?;
+             if lock.is_some() {
+                 identity::omit_preview_pins(&mut display)?;
+             }
+             let preview = serde_yaml::to_string(&display)?;
              println!("Dry run: Would write the following config to {} (webhook URLs and unclassified setting values redacted):\n{}", config_path, preview);
          } else {
              println!("Writing generated config to {}", config_path);
@@ -2588,6 +2603,26 @@ mod tests {
             assert!(err.to_string().contains("release repository") || err.to_string().contains("Release repository") || err.to_string().contains("repository identity"),"{err}");
             assert_eq!(std::fs::read_to_string(path).unwrap(),original);
         }
+    }
+
+    #[tokio::test]
+    async fn sync_from_org_keeps_locked_ids_out_of_config() {
+        let mut server = mockito::Server::new_async().await;
+        let repos = [("app", json!({"private":true,"visibility":"private","id":42,"owner":{"id":12}}))];
+        let _mocks = mock_org_full(&mut server, &repos, |_| json!([]), |_| Some(vec![])).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let lock = dir.path().join("config.lock.yaml");
+        let original = "org: o\nowner_id: 12\nrepositories: {app: 42}\n";
+        std::fs::write(&lock,original).unwrap();
+        std::fs::write(&path, super::release::tests::CONFIG.replace("    repository_id: 42\n    owner_id: 12\n","")).unwrap();
+        let path = path.to_str().unwrap();
+        client(&server).generate_config_and_write(path, false).await.unwrap();
+        let yaml = std::fs::read_to_string(path).unwrap();
+        assert!(!yaml.contains("repository_id:") && !yaml.contains("owner_id:"));
+        assert_eq!(std::fs::read_to_string(lock).unwrap(),original);
+        let imported = Config::from_file_with_defaults(path,None).unwrap();
+        assert_eq!(imported.repos[0].release_protection.as_ref().unwrap().repository_id,42);
     }
 
     #[tokio::test]

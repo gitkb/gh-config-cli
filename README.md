@@ -101,6 +101,10 @@ cargo build --release
 
 ### Commands
 
+To adopt [release protection](#release-protection-for-private-repositories)
+for the first time, run `gh-config lock config.yaml` with `GITHUB_TOKEN` set.
+Review and commit the generated `config.lock.yaml` before syncing.
+
 - **Diff local config with GitHub:**
 
 ```bash
@@ -495,17 +499,15 @@ Run `gh-config diff config.yaml --security-only` before importing live configura
 
 ### Release protection for private repositories
 
-Declare this optional block under an existing private repo. Verify the numeric
-IDs with `gh api repos/OWNER/REPO --jq '[.id,.owner.id]'`. Check **all** OIDC
+Declare this optional block under an existing private repo. Check **all** OIDC
 consumers before adoption because GitHub changes the entire repo's subject.
 
 ```yaml
+org: example
 repos:
 - name: app
   visibility: private
   release_protection:
-    repository_id: 42
-    owner_id: 12
     tag_ruleset: Release tags
     tag_prefix: v
     branch: main
@@ -513,6 +515,29 @@ repos:
     environments: [test, signing]
     oidc_subject: [repo, context, event_name, workflow_ref]
 ```
+
+Run `gh-config lock config.yaml` once with a token that can read the protected
+repositories. The command reads GitHub metadata and creates `config.lock.yaml`
+next to the config. Review the organization, owner ID and repository IDs against
+your existing trust policy and commit both files together. For example, the
+generated file for this config could contain
+
+```yaml
+org: example
+owner_id: 12
+repositories:
+  app: 42
+```
+
+The lock command refuses to overwrite an existing file. To change the set of
+protected repositories, copy the candidate config to a fresh directory, run
+`gh-config lock` on that copy and compare the new lock with the committed one.
+Investigate any changed ID before adopting it. Remove the lock with the last
+release declaration. Sync, diff and import never generate or refresh pins.
+The lock must cover exactly the protected repos. Existing configs with both
+`repository_id` and `owner_id` inline keep working without a lock. To migrate,
+remove both fields from every protected repo before generating the lock and
+verify that the generated IDs match the old pins.
 
 This policy protects creation, updates and deletion of flat tag names beginning
 with the configured prefix. A single wildcard does not cover hierarchical

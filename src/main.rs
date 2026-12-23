@@ -31,6 +31,8 @@ enum Command {
 /// Commands that read or change an organization and need a token.
 #[derive(Subcommand, Debug)]
 enum OrgCommand {
+    /// Discover release identities and create a sibling .lock.yaml file for review
+    Lock { config: String },
     /// Show a line-numbered diff between GitHub state and local config file
     Diff {
         /// Path to the config file
@@ -147,6 +149,11 @@ async fn run_app(command: AppCommand) -> anyhow::Result<()> {
 /// Returns whether differences were found (only `diff` reports any).
 async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
     match command {
+        OrgCommand::Lock { config } => {
+            let path = GitHubClient::lock_release_identities(token, &config).await?;
+            println!("Review and commit {} alongside the configuration.", path.display());
+            Ok(false)
+        }
         OrgCommand::Diff { config, security_only } => {
             info!("Starting gh-config-cli with command: diff, config: {}", config);
             let snapshot = Config::from_file_with_defaults(&config, None)?;
