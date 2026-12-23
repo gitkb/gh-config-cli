@@ -1512,7 +1512,8 @@ impl GitHubClient {
             }
             // Like `archived: false`, a default isn't written.
             for (key, default) in omitted_defaults() {
-                if let Some(value) = full_settings.get(key).filter(|v| **v != default) {
+                let managed = mode != ImportMode::Ordinary && in_file.is_some_and(|repo| repo.settings.contains_key(key));
+                if let Some(value) = full_settings.get(key).filter(|v| managed || **v != default) {
                     settings.insert(key.to_string(), value.clone());
                 }
             }
@@ -1595,7 +1596,8 @@ impl GitHubClient {
             let file_bypass = in_file.map(|r| r.required_checks_bypass.clone()).unwrap_or_default();
             let (required_checks, required_checks_bypass) = match self.read_require_ci(&name).await {
                 Ok(found) => {
-                    if mode != ImportMode::Ordinary && !file_checks.is_empty()
+                    if mode != ImportMode::Ordinary
+                        && (!file_checks.is_empty() || found.as_ref().is_some_and(|rule| !rule.checks.is_empty()))
                         && !found.as_ref().is_some_and(|rule| rule.standard) {
                         return Err(AppError::Config(format!("Repo {name}: missing, inactive or nonstandard {REQUIRE_CI} ruleset blocks import")));
                     }
@@ -1704,7 +1706,9 @@ impl GitHubClient {
         actions::merge_imported_repository_observations(&mut repository_observations, policy_observations.repositories)?;
         for repo in &mut config.repos {
             if let Some(archive) = repository_observations.get(&repo.name.to_ascii_lowercase()).and_then(|known| known.archived) {
-                if archive { repo.settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(true)); }
+                let managed = mode != ImportMode::Ordinary && file.is_some_and(|source| source.repos.iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&repo.name) && r.settings.contains_key(ARCHIVED)));
+                if archive || managed { repo.settings.insert(ARCHIVED.into(), serde_yaml::Value::Bool(archive)); }
                 else { repo.settings.remove(ARCHIVED); }
                 let resolved = format!("{} (archive state)", repo.name);
                 unread.retain(|entry| entry != &resolved);
@@ -2657,6 +2661,7 @@ mod tests {
 
     #[test]
     fn verified_roles_refuse_custom_and_contradictory_evidence() {
+        assert!(import::verify_team_role(None,Some("pull")).is_err());
         assert!(import::verify_team_role(Some("auditor"),Some("pull")).is_err());
         assert!(import::verify_team_role(Some("write"),Some("pull")).is_err());
         assert!(import::verify_team_role(Some("read"),Some("pull")).is_ok());
@@ -2665,7 +2670,7 @@ mod tests {
 
     #[tokio::test]
     async fn verified_import_rejects_lost_checks_pins_and_wider_bypass() {
-        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","match"] {
+        for case in ["missing","unpinned","repinned","always","new-team","evaluate","disabled","nonstandard","roster","external","adopt-evaluate","match"] {
             let mut server = mockito::Server::new_async().await;
             let mode = if case == "always" { "always" } else { "pull_request" };
             let team = if case == "new-team" { 8 } else { 7 };
@@ -2677,6 +2682,7 @@ mod tests {
             if matches!(case,"evaluate" | "disabled") {
                 held["enforcement"] = json!(case);
             }
+            if case == "adopt-evaluate" { held["enforcement"] = json!("evaluate"); }
             if case == "nonstandard" {
                 held["rules"][0]["parameters"]["do_not_enforce_on_create"] = json!(true);
             }
@@ -2689,7 +2695,12 @@ mod tests {
                     .with_body(r#"[{"login":"added"}]"#).create_async().await);
             }
             let yaml = "org: o\nteams: [{name: core, members: []}]\nrepos:\n- name: app\n  required_checks: [{context: A, app_id: 9}]\n  required_checks_bypass: [{team: core, mode: pull_request}]\n";
-            let file = write_file(yaml);
+            let yaml = match case {
+                "external" => yaml.replace("teams: [{name: core, members: []}]\n",""),
+                "adopt-evaluate" => "org: o\nteams: [{name: core, members: []}]\nrepos: [{name: app}]\n".to_owned(),
+                _ => yaml.to_owned(),
+            };
+            let file = write_file(&yaml);
             let path = file.path().to_str().unwrap();
             let source = Config::from_file_with_defaults(path,None).unwrap();
             let client = client(&server);
@@ -2743,7 +2754,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verified_import_requires_observed_boolean_before_eliding_auto_merge() {
+    async fn verified_import_requires_observed_boolean_and_preserves_managed_defaults() {
         for fields in [json!({}),json!({"allow_auto_merge":"false"}),json!({"allow_auto_merge":false})] {
             let observed = fields["allow_auto_merge"].is_boolean();
             let mut server = mockito::Server::new_async().await;
@@ -2759,7 +2770,13 @@ mod tests {
             if observed {
                 assert!(diff.unwrap());
                 export.unwrap();
-                assert!(!saved.contains("allow_auto_merge"));
+                assert!(saved.contains("allow_auto_merge: false"));
+                std::fs::write(path, yaml.replace("allow_auto_merge: true","allow_auto_merge: false, archived: false")).unwrap();
+                client.export_config(path,false,ImportMode::Verified).await.unwrap();
+                let managed = Config::from_file_with_defaults(path,None).unwrap();
+                for key in [ALLOW_AUTO_MERGE, ARCHIVED] {
+                    assert_eq!(managed.repos[0].settings[key].as_bool(),Some(false));
+                }
             } else {
                 assert!(diff.unwrap_err().to_string().contains("allow_auto_merge"));
                 assert!(export.unwrap_err().to_string().contains("allow_auto_merge"));

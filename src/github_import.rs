@@ -133,7 +133,11 @@ pub(super) fn verify_team_role(role: Option<&str>, level: Option<&str>) -> AppRe
         Some("read") => "pull",
         Some("write") => "push",
         Some(role) => role,
-        None => level,
+        None => {
+            return Err(AppError::GitHubApi(
+                "Missing exact team repository role".into(),
+            ))
+        }
     };
     if !built_in(reported) || reported != level {
         return Err(AppError::GitHubApi(
@@ -204,9 +208,20 @@ impl GitHubClient {
         let bypass_teams: HashSet<_> = source
             .repos
             .iter()
+            .chain(&snapshot.config.repos)
             .flat_map(|repo| &repo.required_checks_bypass)
             .map(|entry| entry.team.to_ascii_lowercase())
             .collect();
+        if bypass_teams.iter().any(|name| {
+            !source
+                .teams
+                .iter()
+                .any(|team| team.name.eq_ignore_ascii_case(name))
+        }) {
+            return Err(AppError::Config(
+                "External bypass team roster requires explicit owner review before import".into(),
+            ));
+        }
         for team in &source.teams {
             let live = snapshot
                 .config

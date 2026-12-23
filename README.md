@@ -518,7 +518,10 @@ Other verification requirements still apply, including team and user coverage.
 Unobservable default and per-repository branch protections block verified import.
 Verified imports also reject custom team roles, lost required checks, changed
 explicit application pins, inactive managed rulesets and broader bypass permissions,
-including new members of a declared bypass team. They leave undeclared
+including new members of a declared bypass team. First adoption requires active
+standard checks and reviewed team rosters for every bypass. Team repository
+assignments must report an exact built-in role. Verified exports retain explicit
+default settings, including `archived: false` and `allow_auto_merge: false`. They leave undeclared
 organization Actions defaults unmanaged.
 
 Run `gh-config diff config.yaml --security-only` before importing live configuration. It exits 0 when the declared policies match, 1 for drift (including unmanaged runner groups), and 2 when verification fails. Exports preserve declared security fields; they cannot normalize away a weakened live policy.
