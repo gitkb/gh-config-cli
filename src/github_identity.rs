@@ -2,7 +2,6 @@
 use super::{release, GitHubClient};
 use crate::config::{read_config_yaml, Config};
 use crate::error::{AppError, AppResult};
-use crate::release::component;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -23,24 +22,89 @@ fn invalid() -> AppError {
 }
 
 fn lock_path(path: &str) -> PathBuf {
-    Path::new(path).with_extension("lock.yaml")
+    match path.strip_suffix(".yaml") {
+        Some(stem) => PathBuf::from(format!("{stem}.lock.yaml")),
+        None => PathBuf::from(format!("{path}.lock")),
+    }
+}
+
+fn plain_keys(value: &Value) -> AppResult<()> {
+    let Value::Mapping(fields) = value else {
+        return Err(invalid());
+    };
+    if fields.keys().any(|key| !matches!(key, Value::String(_))) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// A tagged YAML key can decode as a field identifier without matching a raw string lookup.
+fn check_config_keys(config: &Value) -> AppResult<()> {
+    plain_keys(config)?;
+    for repo in config["repos"].as_sequence().ok_or_else(invalid)? {
+        plain_keys(repo)?;
+        if !repo["release_protection"].is_null() {
+            plain_keys(&repo["release_protection"])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_discovery(config: &mut Value) -> AppResult<()> {
+    check_config_keys(config)?;
+    for repo in config
+        .get_mut("repos")
+        .and_then(Value::as_sequence_mut)
+        .ok_or_else(invalid)?
+    {
+        if repo["release_protection"].is_null() {
+            continue;
+        }
+        let fields = repo["release_protection"]
+            .as_mapping_mut()
+            .ok_or_else(invalid)?;
+        // Zero is reserved for unresolved IDs. Ordinary validation and planning reject it.
+        for key in ["repository_id", "owner_id"] {
+            if fields.insert(key.into(), 0u64.into()).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn publish(target: &Path, yaml: &str) -> AppResult<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(yaml.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(target)
+        .map_err(|e| AppError::Io(e.error))?;
+    Ok(())
 }
 
 impl IdentityLock {
     pub(crate) fn load(path: &str) -> AppResult<Option<Self>> {
         let path = lock_path(path);
-        if !path.try_exists().map_err(|_| invalid())? {
-            return Ok(None);
-        }
-        // Decode via Value first so duplicate repository keys cannot silently replace a pin.
-        let value: Value = serde_yaml::from_reader(File::open(path).map_err(|_| invalid())?)
-            .map_err(|_| invalid())?;
+        let label = path.to_string_lossy();
+        let io_error = |e: std::io::Error| AppError::Config(format!("Cannot read {label}: {e}"));
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error(e)),
+        };
+        let value = read_config_yaml(file, &label).map_err(|err| match err {
+            AppError::Io(e) => io_error(e),
+            other => other,
+        })?;
+        plain_keys(&value)?;
+        plain_keys(&value["repositories"])?;
         serde_yaml::from_value(value)
             .map(Some)
-            .map_err(|_| invalid())
+            .map_err(|_| AppError::Config(format!("{label}: invalid release identity lock schema")))
     }
 
     pub(crate) fn bind(&self, config: &mut Value) -> AppResult<()> {
+        check_config_keys(config)?;
         if config["org"].as_str() != Some(&self.org)
             || self.owner_id == 0
             || self.repositories.is_empty()
@@ -115,14 +179,13 @@ impl GitHubClient {
     /// Read the declared repositories and create a new local lock without modifying GitHub.
     pub async fn lock_release_identities(token: &str, path: &str) -> AppResult<PathBuf> {
         let raw = read_config_yaml(File::open(path)?, path)?;
-        let org = raw["org"]
-            .as_str()
-            .filter(|org| component(org))
-            .ok_or_else(invalid)?;
-        Self::new(token, org).create_identity_lock(raw, path).await
+        let config = Config::for_discovery(raw, path)?;
+        Self::new(token, &config.org)
+            .create_identity_lock(config, path)
+            .await
     }
 
-    async fn create_identity_lock(&self, mut raw: Value, path: &str) -> AppResult<PathBuf> {
+    async fn create_identity_lock(&self, mut config: Config, path: &str) -> AppResult<PathBuf> {
         let target = lock_path(path);
         if target.try_exists()? {
             return Err(AppError::Config(
@@ -131,16 +194,13 @@ impl GitHubClient {
             ));
         }
         let mut repositories = BTreeMap::new();
-        let mut details = BTreeMap::new();
+        let mut ids = HashSet::new();
         let mut owner = None;
-        for repo in raw["repos"].as_sequence().ok_or_else(invalid)? {
-            if repo["release_protection"].is_null() {
+        for repo in &mut config.repos {
+            let Some(policy) = &mut repo.release_protection else {
                 continue;
-            }
-            let name = repo["name"]
-                .as_str()
-                .filter(|s| component(s))
-                .ok_or_else(invalid)?;
+            };
+            let name = &repo.name;
             let detail = self.get_repo_settings(name).await?;
             let id = detail
                 .get("id")
@@ -148,34 +208,26 @@ impl GitHubClient {
                 .ok_or_else(invalid)?;
             let account = detail.get("owner").ok_or_else(invalid)?;
             let owner_id = account["id"].as_u64().ok_or_else(invalid)?;
-            if account["login"].as_str() != Some(&self.org)
+            if id == 0
+                || owner_id == 0
+                || !ids.insert(id)
+                || account["login"].as_str() != Some(&self.org)
                 || account["type"].as_str() != Some("Organization")
                 || owner.replace(owner_id).is_some_and(|old| old != owner_id)
             {
                 return Err(invalid());
             }
+            policy.repository_id = id;
+            policy.owner_id = owner_id;
+            release::verify_detail(self, name, policy, &detail)?;
             repositories.insert(name.to_owned(), id);
-            details.insert(name.to_owned(), detail);
         }
         let lock = IdentityLock {
             org: self.org.clone(),
             owner_id: owner.ok_or_else(invalid)?,
             repositories,
         };
-        lock.bind(&mut raw)?;
-        let config = Config::from_value(raw, path)?;
-        for repo in &config.repos {
-            if let Some(policy) = &repo.release_protection {
-                release::verify_detail(
-                    self,
-                    &repo.name,
-                    policy,
-                    details.get(&repo.name).ok_or_else(invalid)?,
-                )?;
-            }
-        }
-        let yaml = serde_yaml::to_string(&lock)?;
-        File::create_new(&target)?.write_all(yaml.as_bytes())?;
+        publish(&target, &serde_yaml::to_string(&lock)?)?;
         Ok(target)
     }
 }
@@ -194,6 +246,75 @@ mod tests {
     const LOCK: &str = "org: o\nowner_id: 12\nrepositories:\n  app: 42\n";
 
     #[test]
+    fn companion_paths_are_distinct_and_publication_never_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "settings.yaml",
+            "settings.yml",
+            "settings",
+            "settings.lock.yaml",
+        ];
+        for name in names {
+            let config = dir.path().join(name);
+            let target = lock_path(config.to_str().unwrap());
+            publish(&target, LOCK).unwrap();
+            assert!(publish(&target, "other").is_err());
+            assert_eq!(fs::read_to_string(target).unwrap(), LOCK);
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), names.len());
+    }
+
+    #[test]
+    fn lock_read_failures_identify_the_file_without_yaml_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        let path = config.to_str().unwrap();
+        let lock = lock_path(path);
+        fs::create_dir(&lock).unwrap();
+        let error = IdentityLock::load(path).err().unwrap().to_string();
+        assert!(error.contains("Cannot read") && error.contains("config.lock.yaml"));
+        fs::remove_dir(&lock).unwrap();
+        fs::write(&lock, "private-canary: [").unwrap();
+        let error = IdentityLock::load(path).err().unwrap().to_string();
+        assert!(
+            error.contains("config.lock.yaml: invalid YAML") && !error.contains("private-canary")
+        );
+    }
+
+    #[test]
+    fn reject_tagged_identifier_keys_before_binding_or_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        let path = config.to_str().unwrap();
+        fs::write(lock_path(path), format!("{LOCK}  !tag app: 99\n")).unwrap();
+        assert!(IdentityLock::load(path).is_err());
+        fs::write(lock_path(path), LOCK).unwrap();
+        for bad in [
+            input().replace("repos:", "!tag repos:"),
+            input().replace("release_protection:", "!tag release_protection:"),
+            input().replace("tag_ruleset:", "!tag tag_ruleset:"),
+        ] {
+            fs::write(path, &bad).unwrap();
+            assert!(Config::from_file_with_defaults(path, None).is_err());
+            assert!(Config::for_discovery(serde_yaml::from_str(&bad).unwrap(), path).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_discovery_fails_locally_before_network_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        let path = config.to_str().unwrap();
+        fs::write(path, format!("{}unknown_top_level: true\n", input())).unwrap();
+        let error = GitHubClient::lock_release_identities("unused", path)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AppError::Config(_)));
+        assert!(error.to_string().contains("unknown_top_level"));
+        assert!(!lock_path(path).exists());
+    }
+
+    #[test]
     fn lock_required_exact_and_unambiguous() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.yml");
@@ -201,7 +322,7 @@ mod tests {
         let load = || Config::from_file_with_defaults(path, None);
         fs::write(path, input()).unwrap();
         assert!(load().is_err());
-        let lock = dir.path().join("settings.lock.yaml");
+        let lock = dir.path().join("settings.yml.lock");
         for invalid in [
             LOCK.replace("o\n", "O\n"),
             LOCK.replace("app", "APP"),
@@ -270,7 +391,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let raw = || serde_yaml::from_str(&input()).unwrap();
+        let raw = || Config::for_discovery(serde_yaml::from_str(&input()).unwrap(), path).unwrap();
         fs::write(path, input()).unwrap();
         let target = client.create_identity_lock(raw(), path).await.unwrap();
         assert!(client.create_identity_lock(raw(), path).await.is_err());
@@ -301,7 +422,10 @@ mod tests {
             .create_async()
             .await;
         assert!(client
-            .create_identity_lock(serde_yaml::from_str(&input()).unwrap(), path)
+            .create_identity_lock(
+                Config::for_discovery(serde_yaml::from_str(&input()).unwrap(), path).unwrap(),
+                path
+            )
             .await
             .is_err());
         assert!(!lock_path(path).exists());

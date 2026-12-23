@@ -32,10 +32,22 @@ impl ReleaseProtection {
         repo: &crate::config::Repo,
         index: usize,
     ) -> AppResult<()> {
+        if self.repository_id == 0 || self.owner_id == 0 {
+            return Err(AppError::Config(format!(
+                "repos[{index}].release_protection requires positive IDs"
+            )));
+        }
+        self.validate_declaration(org, repo, index)
+    }
+
+    pub(crate) fn validate_declaration(
+        &self,
+        org: &str,
+        repo: &crate::config::Repo,
+        index: usize,
+    ) -> AppResult<()> {
         let mut names = HashSet::new();
-        if self.repository_id == 0
-            || self.owner_id == 0
-            || !component(org)
+        if !component(org)
             || !component(&repo.name)
             || repo.visibility.as_deref() != Some("private")
             || [

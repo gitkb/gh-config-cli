@@ -488,6 +488,15 @@ impl Config {
     }
 
     pub(crate) fn from_value(main_config: Value, main_path: &str) -> crate::error::AppResult<Self> {
+        Self::decode(main_config, main_path, false)
+    }
+
+    pub(crate) fn for_discovery(mut raw: Value, path: &str) -> crate::error::AppResult<Self> {
+        crate::github::identity::prepare_discovery(&mut raw)?;
+        Self::decode(raw, path, true)
+    }
+
+    fn decode(main_config: Value, main_path: &str, discovery: bool) -> crate::error::AppResult<Self> {
         // Refuse unknown/misplaced keys with file and schema context; credential-capable boundaries redact unclassified input.
         let mut config: Config = serde_path_to_error::deserialize(main_config)
             .map_err(|e| {
@@ -498,7 +507,11 @@ impl Config {
             })?;
         for (index, repo) in config.repos.iter_mut().enumerate() {
             if let Some(policy) = &repo.release_protection {
-                policy.validate(&config.org, repo, index)?;
+                if discovery {
+                    policy.validate_declaration(&config.org, repo, index)?;
+                } else {
+                    policy.validate(&config.org, repo, index)?;
+                }
             }
             if repo.actions.is_some() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{index}]: do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions")));

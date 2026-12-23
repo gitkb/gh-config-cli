@@ -518,7 +518,9 @@ repos:
 
 Run `gh-config lock config.yaml` once with a token that can read the protected
 repositories. The command reads GitHub metadata and creates `config.lock.yaml`
-next to the config. Review the organization, owner ID and repository IDs against
+next to the config. A lowercase `.yaml` suffix becomes `.lock.yaml`. For any
+other filename the CLI appends `.lock`, so `settings.yml` uses `settings.yml.lock`
+and `settings.yaml` uses `settings.lock.yaml`. Review the organization, owner ID and repository IDs against
 your existing trust policy and commit both files together. For example, the
 generated file for this config could contain
 
