@@ -514,8 +514,9 @@ repos:
     oidc_subject: [repo, context, event_name, workflow_ref]
 ```
 
-This policy protects creation, updates and deletion of every tag beginning
-with the configured prefix. Only organization admins bypass those rules.
+This policy protects creation, updates and deletion of flat tag names beginning
+with the configured prefix. A single wildcard does not cover hierarchical
+tags containing a slash. Only organization admins bypass those rules.
 Each declared environment admits one branch and version tags matching the
 prefix plus `*.*.*`. These are globs. The release workflow must validate
 numeric versions and commit ancestry. The ordered subject binds the repository,
@@ -525,7 +526,8 @@ the permitted subjects and audience.
 `diff` and `diff --security-only` check live state. `sync-from-org` preserves
 explicit intent. `sync --dry-run` previews the same plan as `sync`. Missing
 controls are added, with the subject last. Existing matches require no writes.
-Apply reads back the result. If interrupted, inspect the live controls and
+Apply verifies the tag and deployment controls before changing the subject,
+then reads back the final state. If interrupted, inspect the live controls and
 retry. Conflicting rules, unexpected refs, hidden bypasses, incomplete
 inventories and different custom subjects require operator review. Existing
 reviewers and unrelated rulesets stay untouched. Removing the block leaves

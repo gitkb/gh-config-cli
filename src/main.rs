@@ -159,7 +159,7 @@ async fn run_org(token: &str, command: OrgCommand) -> AppResult<bool> {
         OrgCommand::Sync { config, dry_run } => {
             info!("Starting gh-config-cli with command: sync, config: {}", config);
             client_for_config(token, &config)?
-                .sync_with_release_token(&config, dry_run, std::env::var("GH_CONFIG_RELEASE_TOKEN").ok().as_deref())
+                .sync_with_release_token(&config, dry_run, std::env::var_os("GH_CONFIG_RELEASE_TOKEN").as_deref())
                 .await?;
             Ok(false)
         }

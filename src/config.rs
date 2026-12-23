@@ -417,6 +417,9 @@ fn config_type_error_context(path: &serde_path_to_error::Path) -> Option<String>
                 return None;
             };
             match segments.next()? {
+                Segment::Map { key } if key == "release_protection" => {
+                    return Some(format!("repos[{index}].release_protection: expected a release policy with correctly typed fields"));
+                }
                 Segment::Map { key } if key == "settings" => {
                     return Some(format!("repos[{index}].settings: expected a mapping of repository setting names to values"));
                 }
@@ -487,7 +490,7 @@ impl Config {
             })?;
         for (index, repo) in config.repos.iter_mut().enumerate() {
             if let Some(policy) = &repo.release_protection {
-                policy.validate(&config.org, repo)?;
+                policy.validate(&config.org, repo, index)?;
             }
             if repo.actions.is_some() && ["default_workflow_permissions", "can_approve_pull_request_reviews"].iter().any(|key| repo.settings.contains_key(*key)) {
                 return Err(crate::error::AppError::Config(format!("{main_path}: repos[{index}]: do not mix actions with legacy workflow-token fields in settings; put workflow-token policy entirely under actions")));

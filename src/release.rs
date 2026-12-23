@@ -26,7 +26,12 @@ pub(crate) fn component(value: &str) -> bool {
 }
 
 impl ReleaseProtection {
-    pub(crate) fn validate(&self, org: &str, repo: &crate::config::Repo) -> AppResult<()> {
+    pub(crate) fn validate(
+        &self,
+        org: &str,
+        repo: &crate::config::Repo,
+        index: usize,
+    ) -> AppResult<()> {
         let mut names = HashSet::new();
         if self.repository_id == 0
             || self.owner_id == 0
@@ -59,7 +64,7 @@ impl ReleaseProtection {
                 .any(|n| !component(n) || !names.insert(n.to_ascii_lowercase()))
             || self.oidc_subject != ["repo", "context", "event_name", "workflow_ref"]
         {
-            return Err(AppError::Config(format!("Repo {}: release_protection requires an existing private repository, pinned IDs, separate version tag ruleset, distinct named environments, matching version pattern and ordered workflow subject. See README.",repo.name)));
+            return Err(AppError::Config(format!("repos[{index}].release_protection requires an existing private repository, pinned IDs, separate version tag ruleset, distinct named environments, matching version pattern and ordered workflow subject. See README.")));
         }
         Ok(())
     }

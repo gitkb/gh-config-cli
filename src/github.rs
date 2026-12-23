@@ -1646,7 +1646,7 @@ impl GitHubClient {
     }
 
     /// Optionally use a narrower installation token for release controls.
-    pub async fn sync_with_release_token(&mut self, config_path: &str, dry_run: bool, token: Option<&str>) -> AppResult<()> {
+    pub async fn sync_with_release_token(&mut self, config_path: &str, dry_run: bool, token: Option<&std::ffi::OsStr>) -> AppResult<()> {
         let config = crate::config::Config::from_file_with_defaults(config_path, None)?;
         self.org = config.org.clone(); // Set org from config
         check_archived(&config)?;
@@ -1674,7 +1674,9 @@ impl GitHubClient {
             bypass_actors(&self.org, repo, &teams)?;
         }
         let actions_plan = self.plan_actions_policy(&config).await?;
-        let release_client = token.map(|t| GitHubClient::new(t, &self.org));
+        let release_client = if config.repos.iter().any(|r| r.release_protection.is_some()) {
+            release::release_token(token)?.map(|t| GitHubClient::new(t, &self.org))
+        } else { None };
         release_client.as_ref().unwrap_or(self).sync_release(&config, dry_run).await?;
         let creation_admission = actions_plan.2.clone();
         let repository_observations = actions_plan.3.clone();
@@ -1797,6 +1799,9 @@ impl GitHubClient {
         }
         check_archived(local_config)?;
         check_access_levels(local_config)?;
+        if local_config.repos.iter().any(|r| r.release_protection.is_some()) {
+            self.plan_actions_policy(local_config).await?;
+        }
         let release_drift = self.release_plan(local_config).await?;
 
         // --- Step 2: Fetch FULL GitHub org state (unfiltered, as sync-from-github would write) ---

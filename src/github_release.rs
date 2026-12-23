@@ -3,6 +3,16 @@ use super::*;
 use crate::release::ReleaseProtection;
 use serde_json::Value;
 
+pub(super) fn release_token(raw: Option<&std::ffi::OsStr>) -> AppResult<Option<&str>> {
+    raw.map(|v| {
+        v.to_str()
+            .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_graphic()))
+            .ok_or_else(|| AppError::Config("Invalid GH_CONFIG_RELEASE_TOKEN".into()))
+    })
+    .transpose()
+}
+
+#[derive(PartialEq)]
 pub(super) struct Change {
     method: Method,
     path: String,
@@ -10,6 +20,10 @@ pub(super) struct Change {
 }
 
 impl Change {
+    fn subject(&self) -> bool {
+        self.path.ends_with("/actions/oidc/customization/sub")
+    }
+
     pub(super) fn describe(&self) -> String {
         format!("{} {} {}", self.method, self.path, self.body)
     }
@@ -44,11 +58,11 @@ impl GitHubClient {
 
     pub(super) async fn release_plan(&self, config: &Config) -> AppResult<Vec<Change>> {
         let mut plan = Vec::new();
-        for repo in &config.repos {
+        for (index, repo) in config.repos.iter().enumerate() {
             let Some(policy) = &repo.release_protection else {
                 continue;
             };
-            policy.validate(&config.org, repo)?;
+            policy.validate(&config.org, repo, index)?;
             if self.org != config.org {
                 return Err(AppError::Config("Release organization mismatch".into()));
             }
@@ -86,10 +100,25 @@ impl GitHubClient {
             let expected = ruleset(policy);
             if let Some(id) = matched {
                 let mut actual = self.release_read(&format!("{path}/{id}")).await?;
-                let rules = actual["rules"]
-                    .as_array_mut()
+                let rules = actual
+                    .get_mut("rules")
+                    .and_then(Value::as_array_mut)
                     .ok_or_else(|| conflict("tag rules"))?;
                 rules.sort_by_key(|r| r["type"].to_string());
+                // GitHub represents the sole organization administrator actor
+                // with either null or 1. Its type and mode still have to match.
+                if let Some([actor]) = actual
+                    .get_mut("bypass_actors")
+                    .and_then(Value::as_array_mut)
+                    .map(Vec::as_mut_slice)
+                {
+                    if actor["actor_type"] == "OrganizationAdmin"
+                        && actor["bypass_mode"] == "always"
+                        && actor["actor_id"] == 1
+                    {
+                        actor["actor_id"] = Value::Null;
+                    }
+                }
                 let mut desired = expected;
                 desired["rules"]
                     .as_array_mut()
@@ -191,25 +220,44 @@ impl GitHubClient {
         Ok(plan)
     }
 
+    async fn write_release(&self, change: Change) -> AppResult<()> {
+        info!("Applying {}", change.describe());
+        let url = format!("{}{}", self.api_url, change.path);
+        if change.method == Method::PUT {
+            self.send_put(&url, Some(change.body)).await
+        } else {
+            self.send_post(&url, change.body).await
+        }
+    }
+
     pub(super) async fn sync_release(&self, config: &Config, dry_run: bool) -> AppResult<()> {
         let plan = self.release_plan(config).await?;
         if plan.is_empty() {
             return Ok(());
         }
-        for change in plan {
-            if dry_run {
+        let (subjects, controls): (Vec<_>, Vec<_>) = plan.into_iter().partition(Change::subject);
+        if dry_run {
+            for change in controls.iter().chain(&subjects) {
                 println!("[Dry Run] Would {}", change.describe());
-                continue;
             }
-            info!("Applying {}", change.describe());
-            let url = format!("{}{}", self.api_url, change.path);
-            if change.method == Method::PUT {
-                self.send_put(&url, Some(change.body)).await?
-            } else {
-                self.send_post(&url, change.body).await?
+            return Ok(());
+        }
+        for change in controls {
+            self.write_release(change).await?;
+        }
+        if !subjects.is_empty() {
+            // A successful response alone cannot establish effective enforcement.
+            // Do not activate any subject if prerequisites are missing or new
+            // changes appeared after the initial plan.
+            let fresh = self.release_plan(config).await?;
+            if fresh.iter().any(|change| !subjects.contains(change)) {
+                return Err(AppError::GitHubApi("Release prerequisites did not converge. Inspect partial changes before retrying. OIDC updates withheld.".into()));
+            }
+            for change in fresh {
+                self.write_release(change).await?;
             }
         }
-        if !dry_run && !self.release_plan(config).await?.is_empty() {
+        if !self.release_plan(config).await?.is_empty() {
             return Err(AppError::GitHubApi(
                 "Release protections did not converge. Inspect the partial changes and rerun sync."
                     .into(),
@@ -257,7 +305,7 @@ repos:
         get(
             &mut s,
             "/orgs/o/repos?type=all&per_page=100",
-            json!([detail]),
+            if conflict=="inventory" {json!([{"id":42,"name":"app","private":false,"visibility":"public","archived":false}])} else {json!([detail])},
         )
         .await;
         get(&mut s, "/repos/o/app", detail).await;
@@ -274,6 +322,12 @@ repos:
             rule["rules"].as_array_mut().unwrap().reverse();
             if conflict == "actors" {
                 rule["bypass_actors"] = json!([])
+            }
+            if conflict == "malformed" {
+                rule = json!([])
+            }
+            if conflict == "numeric" {
+                rule["bypass_actors"][0]["actor_id"] = json!(1)
             }
             get(&mut s, "/repos/o/app/rulesets/2", rule).await;
         }
@@ -312,6 +366,13 @@ repos:
         if conflict == "subject" {
             subject = json!({"use_default":false,"include_claim_keys":["repo"]})
         }
+        if conflict == "activate" {
+            s.mock("GET", "/repos/o/app/actions/oidc/customization/sub")
+                .expect(2)
+                .with_body(json!({"use_default":true}).to_string())
+                .create_async()
+                .await;
+        }
         get(
             &mut s,
             "/repos/o/app/actions/oidc/customization/sub",
@@ -329,6 +390,17 @@ repos:
     }
 
     #[tokio::test]
+    async fn activates_subject_once_with_verified_controls_and_reads_back() {
+        let (mut server, client) = fixture(false, "activate").await;
+        let write = server.mock("PUT","/repos/o/app/actions/oidc/customization/sub")
+            .match_body(Matcher::Json(json!({"use_default":false,"include_claim_keys":["repo","context","event_name","workflow_ref"]})))
+            .expect(1).with_status(200).with_body("{}").create_async().await;
+        client.sync_release(&config(), false).await.unwrap();
+        client.sync_release(&config(), false).await.unwrap();
+        write.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn missing_controls_are_planned_before_subject_and_partial_apply_fails() {
         let (mut server, client) = fixture(true, "").await;
         let plan = client.release_plan(&config()).await.unwrap();
@@ -339,11 +411,12 @@ repos:
         client.sync_release(&config(), true).await.unwrap();
         let mut writes = Vec::new();
         for change in plan {
+            let expected = usize::from(!change.subject());
             writes.push(
                 server
                     .mock(change.method.as_str(), change.path.as_str())
                     .match_body(Matcher::Json(change.body))
-                    .expect(1)
+                    .expect(expected)
                     .with_status(200)
                     .with_body("{}")
                     .create_async()
@@ -360,7 +433,7 @@ repos:
 
     #[tokio::test]
     async fn conflicting_live_state_never_writes() {
-        for key in ["actors", "policy", "extra", "page", "subject"] {
+        for key in ["actors", "policy", "extra", "page", "subject", "malformed"] {
             let (mut server, client) = fixture(key == "subject", key).await;
             let never = server
                 .mock("POST", "/repos/o/app/rulesets")
@@ -376,6 +449,78 @@ repos:
         let (_server, client) = fixture(false, "").await;
         let replaced = Config::from_yaml_str(&CONFIG.replace("42", "43"), "test").unwrap();
         assert!(client.release_plan(&replaced).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn numeric_admin_matches_and_inconsistent_inventory_blocks_sync_and_diff() {
+        let (_server, client) = fixture(false, "numeric").await;
+        assert!(!client.diff_security_config(&config()).await.unwrap());
+        let (mut server, mut client) = fixture(true, "inventory").await;
+        let never = server
+            .mock("POST", "/repos/o/app/rulesets")
+            .expect(0)
+            .create_async()
+            .await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), CONFIG).unwrap();
+        assert!(client
+            .sync(file.path().to_str().unwrap(), false)
+            .await
+            .is_err());
+        assert!(client.diff_security_config(&config()).await.is_err());
+        assert!(client.diff_config(&config()).await.is_err());
+        never.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn settings_alias_cannot_target_release_identity() {
+        for settings in [
+            "name: moved",
+            "use_default: true",
+            "include_claim_keys: [repo]",
+        ] {
+            let (mut server, client) = fixture(false, "").await;
+            get(&mut server,"/repos/o/old",json!({"name":"app","full_name":"o/app","id":42,"private":true,"visibility":"private","archived":false})).await;
+            let text =
+                format!("{CONFIG}- name: old\n  visibility: private\n  settings: {{{settings}}}\n");
+            let parsed = Config::from_yaml_str(&text, "test").unwrap();
+            let err = client.diff_security_config(&parsed).await.unwrap_err();
+            assert!(
+                err.to_string().contains("same canonical repository"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn safe_validation_and_credential_errors() {
+        for text in [
+            CONFIG.replace("42", "private-canary"),
+            CONFIG.replace("name: app", "name: private-canary/invalid"),
+            CONFIG.replace("owner_id", "private-canary"),
+        ] {
+            let error = Config::from_yaml_str(&text, "test")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !error.contains("private-canary") && error.contains("repos[0].release_protection"),
+                "{error}"
+            );
+        }
+        assert_eq!(release_token(None).unwrap(), None);
+        assert_eq!(
+            release_token(Some("scoped".as_ref())).unwrap(),
+            Some("scoped")
+        );
+        for token in ["", "private-canary\n"] {
+            let err = release_token(Some(token.as_ref())).unwrap_err();
+            assert!(!err.to_string().contains("private-canary"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(release_token(Some(std::ffi::OsStr::from_bytes(&[255]))).is_err());
+        }
     }
 
     #[test]

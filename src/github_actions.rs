@@ -1012,6 +1012,7 @@ impl GitHubClient {
         observed: &mut std::collections::BTreeMap<u64, RepositoryObservation>,
     ) -> AppResult<std::collections::BTreeMap<u64, usize>> {
         let mut configured = std::collections::BTreeMap::new();
+        let release_scope = config.repos.iter().any(|r| r.release_protection.is_some());
         for (index, repo) in config.repos.iter().enumerate() {
             let live = inventory
                 .iter()
@@ -1022,6 +1023,8 @@ impl GitHubClient {
                 || written_public(repo)?.is_some()
                 || has_actions_settings(repo)
                 || repo.settings.contains_key("new_owner")
+                || release_scope && (repo.release_protection.is_some()
+                    || ["name","use_default","include_claim_keys"].iter().any(|k| repo.settings.contains_key(*k)))
                 || repo.visibility.as_deref().is_some_and(|v| v != "private")
             {
                 let state = match self.get_repo_settings(&repo.name).await {
@@ -1111,6 +1114,15 @@ impl GitHubClient {
                     AppError::GitHubApi("Configured repository missing from inventory".into())
                 })?;
                 verified_inventory_identity(inventory, &known.name, id)?;
+                // Join the pinned release identity to the same evidence used by
+                // workflow, publication, and runner policy before any writes.
+                if let Some(policy) = &repo.release_protection {
+                    if id != policy.repository_id || known.name != repo.name {
+                        return Err(AppError::GitHubApi("Release repository identity changed. Review migration first.".into()));
+                    }
+                    remember_observation(observed, id, &repo.name, &repo.name,
+                        (Some(true), Some("private")), Some(false))?;
+                }
                 remember_observation(
                     observed,
                     id,
@@ -2682,6 +2694,9 @@ impl GitHubClient {
         }
         for repo in &mut file.repos {
             if let Some(canonical) = aliases.get(&repo.name.to_ascii_lowercase()) {
+                if repo.release_protection.is_some() {
+                    return Err(AppError::Config("Release repository renamed. Review the OIDC subject and migrate the declaration before export.".into()));
+                }
                 repo.name = canonical.clone();
                 if repo
                     .settings
@@ -2800,7 +2815,7 @@ fn has_visibility_policy_dependency(file: &Config, repo: &Repo) -> bool {
 }
 
 fn has_policy_dependency(file: &Config, repo: &Repo) -> bool {
-    has_visibility_policy_dependency(file, repo)
+    repo.release_protection.is_some() || has_visibility_policy_dependency(file, repo)
         || has_actions_settings(repo) && has_permissive_policy(file, repo)
 }
 
@@ -5537,6 +5552,21 @@ mod review_regressions {
             .expect("existing alias"));
         metadata.assert_async().await;
         extra.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn export_refuses_release_rename_before_replacing_file() {
+        let mut server = mockito::Server::new_async().await;
+        let _fixture = export_fixture_visibility(&mut server, "new", false, "private").await;
+        get(&mut server, "/repos/o/app",
+            json!({"id":7,"name":"new","full_name":"o/new","private":true,"visibility":"private","archived":false})).await;
+        let original = crate::github::release::tests::CONFIG.replace("42", "7")
+            .replace("  visibility:", "  actions: {default_workflow_permissions: read}\n  visibility:");
+        let saved = file(&original);
+        let path = saved.path().to_str().unwrap();
+        let err = client(&server).generate_config_and_write(path, false).await.unwrap_err();
+        assert!(err.to_string().contains("Release repository renamed"), "{err}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
 
     #[tokio::test]
